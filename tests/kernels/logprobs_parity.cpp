@@ -5,6 +5,9 @@
 // and the ids exactly its order (larger first, ties to the lower id). A row's output must not depend on the batch width
 // or its place in it: every row is also run alone and compared bit for bit. Then a microbench: us per call and GB/s
 // over the bytes the rows hold (one pass: the chunks are read once into shared memory).
+//
+// The ids runs (listed rows) pick by token id: [0] must be the log probability at the smallest list position holding
+// the pick (-inf when the list does not hold it), [1] the row's logsumexp as without ids.
 #include "basalt/kernels/logprobs.hpp"
 
 #include <cuda_runtime.h>
@@ -142,14 +145,33 @@ int run_width(int n_vocab) {
 }
 
 int run_ids(int n_cols) {
-    constexpr int R = 4;
+    constexpr int R = 8;
     const int top = 16;
     std::vector<float> h((size_t) R * n_cols);
-    std::vector<int32_t> picks(R, 0), ids((size_t) n_cols);
+    std::vector<int32_t> picks(R, -1), ids((size_t) n_cols);
     for (int r = 0; r < R; ++r)
         for (int i = 0; i < n_cols; ++i) h[(size_t) r * n_cols + i] = normal(r % 2 ? 2.0f : 5.0f);
     for (int i = std::max(0, n_cols - 3000); i < n_cols; ++i) h[(size_t) 2 * n_cols + i] = -INFINITY;
     for (int c = 0; c < n_cols; ++c) ids[(size_t) c] = c % 5 == 3 ? -1 : (int32_t) (((uint64_t) c * 2654435761u) % 248320u);
+    // Listed picks are token ids, not columns. Row 0: an id the list holds exactly once, at a position unlike the
+    // id, so the old column-at-the-id indexing would read another column. Row 1: an id no row holds. Row 2: an id
+    // held once inside the masked tail. Row 3: no pick. Rows 4+: more mapped ids.
+    std::vector<int> count(248320, 0);
+    for (int c = 0; c < n_cols; ++c)
+        if (ids[(size_t) c] >= 0) ++count[ids[(size_t) c]];
+    int c0 = -1;
+    for (int c = 0; c < n_cols; ++c)
+        if (ids[(size_t) c] >= 0 && count[ids[(size_t) c]] == 1 && ids[(size_t) c] != c) { c0 = c; break; }
+    CHECK(c0 >= 0);
+    if (c0 >= 0) picks[0] = ids[(size_t) c0];
+    picks[1] = 248327;                                                  // held by no row
+    for (int c = std::max(0, n_cols - 3000); c < n_cols; ++c)
+        if (ids[(size_t) c] >= 0 && count[ids[(size_t) c]] == 1) { picks[2] = ids[(size_t) c]; break; }
+    for (int r = 4; r < R; ++r) {
+        int c = (r * 977 + 13) % n_cols;
+        while (ids[(size_t) c] < 0) c = (c + 1) % n_cols;
+        picks[(size_t) r] = ids[(size_t) c];
+    }
     float *d_logits = nullptr, *d_a = nullptr, *d_b = nullptr, *d_scratch = nullptr;
     int32_t *d_picks = nullptr, *d_ids = nullptr;
     CU(cudaMalloc((void**) &d_logits, h.size() * sizeof(float)));
@@ -170,7 +192,22 @@ int run_ids(int n_cols) {
     for (int r = 0; r < R; ++r) {
         const float* oa = a.data() + (size_t) r * kLogprobStride;
         const float* ob = b.data() + (size_t) r * kLogprobStride;
-        CHECK(std::memcmp(oa, ob, 2 * sizeof(float)) == 0);
+        // [1]: the row's logsumexp, the same with or without the id list
+        CHECK(std::memcmp(oa + 1, ob + 1, sizeof(float)) == 0);
+        // [0]: the pick's log probability at the list position holding the pick's id, -inf when it holds none
+        const int32_t pick = picks[(size_t) r];
+        int col = -1;
+        if (pick >= 0)
+            for (int c = 0; c < n_cols; ++c)
+                if (ids[(size_t) c] == pick) { col = c; break; }
+        if (col >= 0) {
+            const Ref ref = reference(h.data() + (size_t) r * n_cols, n_cols, col, top);
+            if (std::isinf(ref.pick)) CHECK(std::isinf(ob[0]) && ob[0] < 0);
+            else CHECK(std::fabs(ob[0] - ref.pick) < 2e-6);
+        } else {
+            CHECK(std::isinf(ob[0]) && ob[0] < 0);
+        }
+        if (r == 0 && c0 >= 0) CHECK(col != pick);   // the row that tells the position lookup from the old column indexing
         for (int k = 0; k < top; ++k) {
             int32_t ia = 0, ib = 0;
             std::memcpy(&ia, &oa[2 + 2 * k], sizeof ia);
@@ -182,7 +219,28 @@ int run_ids(int n_cols) {
         }
     }
     CHECK(unmapped > 0);
-    std::printf("row_logprobs n_cols=%d with ids: exact match (%d unmapped)\n", n_cols, unmapped);
+    std::printf("row_logprobs n_cols=%d with ids: pick at its list position, top-k mapped (%d unmapped)\n", n_cols, unmapped);
+
+    // microbench: the listed path, us per call and GB/s over the bytes the rows hold
+    for (int rows : {1, 8}) {
+        cudaEvent_t e0, e1;
+        CU(cudaEventCreate(&e0));
+        CU(cudaEventCreate(&e1));
+        for (int i = 0; i < 5; ++i) row_logprobs(d_logits, rows, n_cols, d_picks, top, d_b, d_scratch, nullptr, d_ids);
+        constexpr int N = 200;
+        CU(cudaEventRecord(e0));
+        for (int i = 0; i < N; ++i) row_logprobs(d_logits, rows, n_cols, d_picks, top, d_b, d_scratch, nullptr, d_ids);
+        CU(cudaEventRecord(e1));
+        CU(cudaEventSynchronize(e1));
+        float ms = 0;
+        CU(cudaEventElapsedTime(&ms, e0, e1));
+        const double us = ms * 1000.0 / N;
+        const double bytes = (double) rows * n_cols * sizeof(float);
+        std::printf("  listed rows %d top %2d: %7.1f us/call, %6.1f GB/s over %.1f MB read\n", rows, top, us,
+                    bytes / us / 1e3, bytes / 1e6);
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+    }
     cudaFree(d_logits);
     cudaFree(d_a);
     cudaFree(d_b);

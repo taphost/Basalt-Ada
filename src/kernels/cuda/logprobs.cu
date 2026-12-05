@@ -35,6 +35,25 @@ __device__ void block_best(float& bv, int& bi, float* s_v, int* s_i, int tid) {
     __syncthreads();
 }
 
+// The smallest position of `id` in ids[0..n), -1 when the list does not hold it: the block's answer, every thread
+// gets it. `s_i` is the block's kWarps-int scratch, free between two block_best rounds.
+__device__ int block_find(const int32_t* __restrict__ ids, int n, int id, int* s_i, int tid) {
+    int col = -1;
+    for (int k = tid; k < n; k += kThreads)
+        if (ids[k] == id && col < 0) col = k;
+    for (int o = 16; o > 0; o >>= 1) {
+        const int oc = __shfl_xor_sync(0xffffffffu, col, o);
+        if (oc >= 0 && (col < 0 || oc < col)) col = oc;
+    }
+    if ((tid & 31) == 0) s_i[tid >> 5] = col;
+    __syncthreads();
+    int best = s_i[0];
+    for (int w = 1; w < kWarps; ++w)
+        if (s_i[w] >= 0 && (best < 0 || s_i[w] < best)) best = s_i[w];
+    __syncthreads();
+    return best;
+}
+
 // chunk `chunk` of row `row`: its max, the sum of exp(x - max) and its `top` likeliest entries (raw logits)
 __device__ void chunk_stage(const float* __restrict__ logits, int n_vocab, int top, float* __restrict__ scratch, int chunk,
                             int row, int tid) {
@@ -113,6 +132,17 @@ __device__ void merge_stage(const float* __restrict__ logits, int n_vocab, const
         }
     }
     __syncthreads();
+    // The row's column that scores the pick. Whole mode (no ids): the row is the full vocab and the pick already is
+    // its column. Listed mode: the rows are the id list's rows and the pick a token id, so the column is the
+    // smallest list position holding it. -1 when the pick is not scored.
+    int col = -1;
+    if (ids != nullptr) {
+        const int pick = picks[row];
+        if (pick >= 0) col = block_find(ids, n_vocab, pick, s_i, tid);
+    } else {
+        const int pick = picks[row];
+        if (pick >= 0 && pick < n_vocab) col = pick;
+    }
     if (tid == 0) {
         double sum = 0.0;
         for (int c = 0; c < nc; ++c) sum += s_c[c];   // in chunk order
@@ -120,9 +150,8 @@ __device__ void merge_stage(const float* __restrict__ logits, int n_vocab, const
         const double inf_lp = (mx > 0.0f && sum > 0.0) ? (sum > 1.0 ? -log(sum) : 0.0) : (double) -INFINITY;
         s_lse = lse;
         s_inf_lp = inf_lp;
-        const int pick = picks[row];
-        if (pick >= 0 && pick < n_vocab) {
-            const float lp = logits[(size_t) row * n_vocab + pick];
+        if (col >= 0) {
+            const float lp = logits[(size_t) row * n_vocab + col];
             if (isfinite(mx)) o[0] = (float) ((double) lp - lse);
             else if (mx > 0.0f) o[0] = lp == mx ? (float) inf_lp : -INFINITY;
             else o[0] = -INFINITY;
