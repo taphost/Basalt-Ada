@@ -1021,13 +1021,14 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(self.engine.slot_owner, {})
 
     def test_the_session_headers_a_load_balancer_sends_all_count(self):
-        self.start(6)
+        self.start(8)
         self.together([(lambda h=h, n=n: self.chat_session("turn " * n, {h: "s-" + h}))
-                       for n, h in enumerate(("x-llm-flow-id", "x-claude-code-session-id", "x-session-id",
-                                              "x-session-affinity", "x-grok-conv-id", "x-grok-session-id"))])
+                       for n, h in enumerate(("x-opencode-session-id", "x-opencode-session", "x-llm-flow-id",
+                                              "x-claude-code-session-id", "x-session-id", "x-session-affinity",
+                                              "x-grok-conv-id", "x-grok-session-id"))])
         owners = set(self.engine.slot_owner.values())
-        for h in ("x-llm-flow-id", "x-claude-code-session-id", "x-session-id", "x-session-affinity",
-                  "x-grok-conv-id", "x-grok-session-id"):
+        for h in ("x-opencode-session-id", "x-opencode-session", "x-llm-flow-id", "x-claude-code-session-id",
+                  "x-session-id", "x-session-affinity", "x-grok-conv-id", "x-grok-session-id"):
             self.assertIn("s-" + h, owners, h)
 
     def test_overlapping_requests_of_one_session_spread_over_slots(self):
