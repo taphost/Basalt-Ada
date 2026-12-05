@@ -100,7 +100,7 @@ python tools/convert/convert.py \
 *Pass `--no-vision` instead of `--mmproj` if you do not need image/video input, omit `--mtp-source` if you plan to attach DFlash2 below, and add `--head-quant Q8_0` when the GGUF stores the head as Q6_K: the DFlash2 listed-head fast path reads a Q8_0 plain head.*
 
 ### 2. Attaching a Drafter to an Existing `.basalt` Pack
-- **DFlash2 for `Qwen4-35B-A3B` (`qwen4exp`)** (recommended: higher acceptance length and no elastic draft KV, freeing enough VRAM for full 512K `--kv int8` on 12 GB):
+- **DFlash2 for `Qwen4-35B-A3B` (`qwen4exp`)** (recommended: higher acceptance length and no elastic draft KV, freeing enough VRAM for full 512K `--kv int8` on 12 GB; build the base pack with `--head-quant Q8_0` for the listed-head fast path):
 
 ```bash
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/hf/Qwen4-35B-A3B-Dflash2
@@ -220,6 +220,8 @@ Measured with `basalt-bench` (`--seed 42`) with listed draft-vocab head, adaptiv
 | **`UD-Q5_K_XL`** (warm `.prof` + adaptive swaps, `--ram-reserve-mib 1024`) | **2,887** | — | **89.1** (`68.9%` acc, `dl 2.06`) | **216.9** (`95.3%` acc, `dl 6.56`) | **87.0** (`55.3%` acc, `dl 1.69`) | Standalone `pp8192` `+25.0%` vs `2,309` pre-optimization baseline |
 | **`AD-Q4_K_M`** (cold `--adapt-swaps 0`, ~1.1 GiB SSD spill) | **3,172** | **4,172** | **66.3** (`71.7%` acc, `dl 1.39`) | **113.5** (`97.9%` acc, `dl 6.19`) | **63.3** (`59.6%` acc, `dl 1.25`) | Adaptive confidence window: `+46.4%` conv / `+5.9%` struct / `+78.8%` prose vs fixed-8 DFlash2 |
 
+The listed draft-vocab head needs a Q8_0 plain head in the pack; a GGUF conversion supplies it with `--head-quant Q8_0` (step 1 above).
+
 ### 3. Long-Context Elastic KV Scaling (`Qwen4-35B-A3B UD-Q5_K_XL` @ `--max-context 524288`)
 
 | Context Depth | `--kv k8v4` (512K + Vision) | `--kv int8` (Lossless Baseline) |
@@ -255,6 +257,7 @@ Single-prompt autonomous Three.js build (`34,317` instanced voxels @ `60 fps` / 
 ## Credits
 
 - **Upstream Engine:** [Basalt](https://github.com/jesdga95/basalt) by jesdga95 and contributors
+- **Upstream Adaptation:** [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) by KurrynDev13 and contributors
 - **Code Foundations:** [Strata](https://github.com/Niko1221/Strata) (MIT), [Infernix](https://github.com/Wallawalla47/Infernix) (Apache-2.0), [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), and [NInfer](https://github.com/Neroued/ninfer) — see [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)
 - **Models &amp; Quantizations:** [Qwen](https://huggingface.co/Qwen), [inclusionAI](https://huggingface.co/inclusionAI) (Ling-3.2-Air), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash), [Google](https://huggingface.co/google) (Gemma 4), [Unsloth](https://huggingface.co/unsloth), [bartowski](https://huggingface.co/bartowski), [NVIDIA](https://huggingface.co/nvidia), [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4), [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2), and [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
 
