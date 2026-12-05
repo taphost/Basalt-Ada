@@ -14,10 +14,13 @@ not in it.
 
 ```sh
 python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \
-    [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--compat-bf16] [--name NAME]
+    [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--compat-bf16] [--head-quant TYPE] [--name NAME]
 ```
 
-`--help` describes every input. `--compat-bf16` converts GGUF projections stored as BF16 in another type. A pack built this way
+`--help` describes every input. `--compat-bf16` converts GGUF projections stored as BF16 in another type. `--head-quant TYPE` (Q8_0 or Q6_K)
+requantizes `output.weight`, the native head, dequantized from the GGUF's own form: the DFlash2 listed-head fast path reads a Q8_0 plain
+head, and a GGUF often stores it as Q6_K. A head already in the target type is copied untouched, and the change is recorded in
+`meta.conversions.head_quant`. A pack built this way
 without the official tuned drafter is slower than the official file.
 
 Each pack's sections, inputs and converter command are on the page for its model.

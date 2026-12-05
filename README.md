@@ -97,7 +97,7 @@ python tools/convert/convert.py \
   --out models/Qwen4-35B-A3B-UD-Q5_K_XL.basalt \
   --name "Qwen4-35B-A3B UD-Q5_K_XL"
 ```
-*Pass `--no-vision` instead of `--mmproj` if you do not need image/video input, and omit `--mtp-source` if you plan to attach DFlash2 below.*
+*Pass `--no-vision` instead of `--mmproj` if you do not need image/video input, omit `--mtp-source` if you plan to attach DFlash2 below, and add `--head-quant Q8_0` when the GGUF stores the head as Q6_K: the DFlash2 listed-head fast path reads a Q8_0 plain head.*
 
 ### 2. Attaching a Drafter to an Existing `.basalt` Pack
 - **DFlash2 for `Qwen4-35B-A3B` (`qwen4exp`)** (recommended: higher acceptance length and no elastic draft KV, freeing enough VRAM for full 512K `--kv int8` on 12 GB):

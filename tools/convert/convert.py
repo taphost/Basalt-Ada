@@ -37,6 +37,9 @@ Inputs
                      with a self-distilled MTP layer carry one. Its size is checked and its SHA-256 goes to meta.mtp.
                      With --sections-from and --checkpoint it replaces the mtp/dense copied from BASE (same size required)
   --draft-vocab FILE the token subset the draft head may propose (int32 ids; needs --mtp-source)
+--head-quant TYPE  with --gguf: requantize output.weight (the native head) to TYPE (Q8_0 or Q6_K), dequantized
+                   from the GGUF's own form; the gguf section holds the requantized head and meta.tensors the
+                   new type. Q8_0 plain is what the DFlash2 listed-head fast path requires.
 
 From an NVFP4 checkpoint (--sections-from with --checkpoint)
   --checkpoint DIR   NVIDIA Model Optimizer's NVFP4 safetensors (config.json, the model-NNNNN-of-NNNNN shards, the FP8
@@ -117,6 +120,7 @@ import gc
 import hashlib
 import json
 import math
+import numpy as np
 import os
 import re
 import struct
@@ -512,6 +516,40 @@ def convert(a) -> None:
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
                               size_of=lambda name, t: arch.own_section_bytes(name, t))
         kv, tensors = source_tensors(model, arch.own_sections)
+        head_quant = getattr(a, "head_quant", None)
+        head_re = None   # (name, new part bytes, type_id, from_type_name, from_size, to_size)
+        if head_quant is not None:
+            hi = next((i for i, x in enumerate(tensors) if x[0] == "output.weight"), -1)
+            if hi < 0:
+                raise S.ConvertError("--head-quant: output.weight is not among the served tensors")
+            hn, hsrc, hoff, hsize, ht = tensors[hi]
+            if ht.type_name == head_quant:
+                head_quant = None   # already in the wanted form; the pack stays as it would be
+            else:
+                ne = [int(d) for d in ht.shape]
+                if len(ne) != 2 or ne[0] % 256 or ne[1] == 0 or hsize % ne[1]:
+                    raise S.ConvertError(f"--head-quant: output.weight ({ht.type_name}, shape {ne}) cannot be requantized")
+                row_vals, rows = ne
+                # ggml block geometry: Q8_0 is 34 bytes per 32 values, Q6_K 210 bytes per 256; type ids 8 and 14
+                new_size = (rows * row_vals // 32) * 34 if head_quant == "Q8_0" else (rows * row_vals // 256) * 210
+                tid = 8 if head_quant == "Q8_0" else 14
+                if dry:
+                    part = b"\0" * new_size   # a dry run needs the size only
+                else:
+                    quant = {"Q8_0": S.q8_0, "Q6_K": S.q6_k}[head_quant]
+                    raw = model.bytes(hn)
+                    raw_per_row = hsize // rows
+                    chunks = bytearray()
+                    step = max(1, (4 << 20) // row_vals)   # about 4 Mi head values per chunk
+                    for r0 in range(0, rows, step):
+                        r1 = min(rows, r0 + step)
+                        vals = S._dequantize(np.asarray(raw[r0 * raw_per_row:r1 * raw_per_row]), ht.type_name)
+                        chunks += quant(vals)
+                    part = bytes(chunks)
+                    if len(part) != new_size:
+                        raise S.ConvertError(f"--head-quant: produced {len(part)} bytes, expected {new_size}")
+                head_re = (hn, part, tid, ht.type_name, hsize, new_size)
+                print(f"head: output.weight {ht.type_name} -> {head_quant} ({hsize} -> {new_size} bytes)")
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
@@ -571,7 +609,9 @@ def convert(a) -> None:
             job.chunks("experts", experts.chunks(), experts.total)
             job.bytes("experts.layout", experts.layout_text())
             t = time.time()
-            offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
+            gguf_parts = [head_re[1] if head_re is not None and n == head_re[0] else (src, off, size)
+                          for n, src, off, size, _ in tensors]
+            offs = w.add_parts("gguf", gguf_parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tensor_offsets = dict(zip((x[0] for x in tensors), offs))
             own_entries = {}
@@ -692,6 +732,15 @@ def convert(a) -> None:
                 **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
             }
+            if head_re is not None:
+                hn, hpart, tid, hfrom, hsize, new_size = head_re
+                te = dict(meta["tensors"][hn])
+                te.update({"type": head_quant, "type_id": tid, "bytes": new_size})
+                meta["tensors"][hn] = te
+                meta["conversions"]["head_quant"] = {
+                    "tensor": hn, "from": hfrom, "from_bytes": hsize, "to": head_quant, "to_bytes": new_size,
+                    "note": "dequantized from the source GGUF and requantized; the gguf section part differs "
+                            "from the source tensor's bytes on purpose"}
             if mtp_gguf is not None:
                 mtp_secs = ["mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout"]
                 if mtp_quant:
@@ -1013,6 +1062,9 @@ def main():
     ap.add_argument("--mtp-source", metavar="DIR", help="the drafter's BF16 tensors written by tools/convert/mtp_fetch.py fetch")
     ap.add_argument("--mtp-dense", metavar="FILE", help="a tuned (self-distilled) mtp/dense section to embed (needs --mtp-source)")
     ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (needs --mtp-source)")
+    ap.add_argument("--head-quant", metavar="TYPE", choices=("Q8_0", "Q6_K"), default=None,
+                    help="with --gguf: requantize output.weight (the native head) to TYPE, dequantized from the "
+                         "GGUF's own form; Q8_0 plain is what the DFlash2 listed-head fast path requires")
     ap.add_argument("--name")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")

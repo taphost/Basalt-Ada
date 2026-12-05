@@ -257,6 +257,64 @@ class ConvertTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             convert.convert(self.args(draft_vocab=str(self.t / "dv.bin")))
 
+    # ---------------------------------------------------------------- head requantization (--head-quant)
+    def head_gguf(self, head_type, head):
+        """A one-layer GGUF in the mixed_gguf form plus `output.weight` stored as head_type."""
+        rng = np.random.default_rng(9)
+        g = GGUFWriter()
+        g.add("general.architecture", "qwen")
+        g.add("qwen.block_count", 1, "u32")
+        g.add("tokenizer.ggml.tokens", TOKENS)
+        g.add_f32("token_embd.weight", self.embd)
+        g.add_f32("per_layer_token_embd.weight", self.ple)
+        g.add_f32("blk.0.ffn_gate_inp.weight", self.router)
+        for role, t, cols, nb in (("gate", "Q6_K", 256, 210), ("up", "Q6_K", 256, 210), ("down", "Q8_0", 32, 34)):
+            g.add_raw(f"blk.0.ffn_{role}_exps.weight", [cols, 2, N_EXPERT], t, rng.bytes(nb * 2 * N_EXPERT))
+        quant = {"Q6_K": S.q6_k, "Q8_0": S.q8_0}[head_type]
+        blob = quant(np.ascontiguousarray(head, dtype=np.float32).reshape(-1))
+        g.add_raw("output.weight", [head.shape[1], head.shape[0]], head_type, blob)
+        return g.write(self.t / "head-00001-of-00001.gguf"), blob
+
+    def test_head_quant_requantizes_to_q8_0(self):
+        rng = np.random.default_rng(11)
+        head = (rng.standard_normal((8, 512)) * 0.05).astype(np.float32)
+        path, blob = self.head_gguf("Q6_K", head)
+        want_bytes = 8 * 512 // 32 * 34
+        plain = self.planned(gguf=[str(path)])
+        requant = self.planned(gguf=[str(path)], head_quant="Q8_0")
+        self.assertEqual(requant["gguf"] - plain["gguf"], want_bytes - len(blob))
+        convert.convert(self.args(gguf=[str(path)], head_quant="Q8_0"))
+        m = self.model()
+        meta = json.loads(m.read("meta"))
+        te = meta["tensors"]["output.weight"]
+        self.assertEqual((te["type"], te["type_id"], te["bytes"]), ("Q8_0", 8, want_bytes))
+        hq = meta["conversions"]["head_quant"]
+        self.assertEqual((hq["tensor"], hq["from"], hq["from_bytes"], hq["to"], hq["to_bytes"]),
+                         ("output.weight", "Q6_K", len(blob), "Q8_0", want_bytes))
+        gsec = m.read("gguf")
+        want = S.q8_0(ggufq.dequantize(np.frombuffer(blob, dtype=np.uint8),
+                                        ggufq.GGMLQuantizationType.Q6_K).reshape(-1))
+        self.assertEqual(gsec[te["offset"]:te["offset"] + te["bytes"]], want)
+
+    def test_head_quant_leaves_a_head_already_in_the_target_type(self):
+        rng = np.random.default_rng(12)
+        head = (rng.standard_normal((8, 512)) * 0.05).astype(np.float32)
+        path, blob = self.head_gguf("Q8_0", head)
+        convert.convert(self.args(gguf=[str(path)], head_quant="Q8_0"))
+        m = self.model()
+        meta = json.loads(m.read("meta"))
+        te = meta["tensors"]["output.weight"]
+        self.assertEqual((te["type"], te["type_id"], te["bytes"]), ("Q8_0", 8, len(blob)))
+        self.assertNotIn("head_quant", meta["conversions"])
+        gsec = m.read("gguf")
+        self.assertEqual(gsec[te["offset"]:te["offset"] + te["bytes"]], blob)
+
+    def test_head_quant_needs_output_weight(self):
+        path, _ = self.mixed_gguf(["Q6_K"])
+        with self.assertRaises(SystemExit) as cm:
+            convert.convert(self.args(gguf=[str(path)], head_quant="Q8_0"))
+        self.assertIn("--head-quant", str(cm.exception))
+
     # ---------------------------------------------------------------- per-layer expert formats
     def mixed_gguf(self, gu_types):
         """A GGUF whose layer l has gate/up of gu_types[l] (K-quant blocks, random bytes) and Q8_0 down."""
