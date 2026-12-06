@@ -7,6 +7,7 @@
 namespace basalt::models::qwen4exp {
 
 struct Options : CommonOptions {
+    Options() { ple_io = "auto"; }   // the n-gram table in RAM when it fits after the experts are placed, else direct
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
@@ -123,6 +124,12 @@ struct Options : CommonOptions {
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
+    /// Opt-in looped core adapter directory or safetensors file (`Looped-Qwen4-35B-A3B`). Empty = disabled.
+    std::string loop_path;
+    int loop_depth = 0;                    ///< --loop-depth N (0 = adapter default num_passes)
+    float loopcd_omega = 0.0f;             ///< --loopcd-omega F (0.0 = off)
+    std::string loopcd_ref = "first";      ///< --loopcd-ref first|penult
+    float loopcd_outlier_thresh = 8.0f;    ///< --loopcd-outlier-thresh F (0 = off)
 };
 
 }  // namespace basalt::models::qwen4exp

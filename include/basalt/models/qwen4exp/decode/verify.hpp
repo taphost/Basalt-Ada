@@ -152,9 +152,15 @@ public:
     /// `max_t` <= kVerifyMaxT.  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
+    /// The device arena init carves for windows of up to max_t rows with this head: what a start that sizes its expert
+    /// cache before the verifier sets aside for it.  0 without output.weight.
+    static uint64_t arena_bytes(const WeightTable& wt, const ModelGeometry& g, const SessionState& ss, const NativeHead* head,
+                                int max_t);
     /// The window capacity in rows given to init.  A batch planner must never build a window with more rows than this;
     /// kVerifyMaxT only bounds the graphs, not this verifier.
     int max_t() const { return max_t_; }
+    /// The bytes of the device arena init carved.
+    uint64_t arena_held() const { return arena_held_; }
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
 
@@ -635,9 +641,15 @@ private:
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
 
     // device
+    void size_window(int64_t n_vocab, const ModelGeometry& g, const SessionState& ss, int max_t);
+    uint64_t carve(uint8_t* base, const ModelGeometry& g, const SessionState& ss, int max_t);
     void* arena_ = nullptr;
+    uint64_t arena_held_ = 0;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+    float *loop_anchor_ = nullptr, *loop_m0_ = nullptr, *loop_mprev_ = nullptr;
+    float *loop_cat_ = nullptr, *loop_mid_ = nullptr, *loop_delta_ = nullptr, *loop_rms_ = nullptr;
+    int64_t n_steps_ = 0, n_gdn_virt_ = 0, n_qsa_virt_ = 0;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch

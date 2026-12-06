@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include <string>
 #include <vector>
 
@@ -21,16 +22,20 @@ struct Verifier::WindowRecorder {
     bool run();
     bool inputs();
     bool ple_fork();
-    bool pre(int64_t l);
+    bool pre(int64_t step);
     bool gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split);
     bool qsa(int64_t l, const LayerView& v, bool read_q8);
-    bool post(int64_t l);
+    bool post(int64_t step);
     bool head();
     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }
-    void stamp(int64_t l, int i) const {
-        if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
+    void stamp(int64_t step, int i) const {
+        if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (step * kProfPer + i), cs);
     }
-    bool lazy_layer(int64_t l) const { return lazy && l < v_.le_ && gdn_idx[(size_t) l] > gdn_first; }
+    bool lazy_layer(int64_t step) const { return lazy && step < step_hi && gdn_idx[(size_t) step] > gdn_first; }
+    int64_t step_phys(int64_t step) const {
+        const auto& la = kernels::loop_adapter();
+        return la.loaded() ? la.step(step).phys_layer : step;
+    }
 
     Verifier& v_;
     int T;
@@ -68,6 +73,8 @@ struct Verifier::WindowRecorder {
     const int32_t* pos_i = nullptr;
     std::vector<int64_t> gdn_idx, qsa_idx;
     int64_t gdn_first = -1;
+    int64_t step_lo = 0, step_hi = 0, cur_step = 0;
+    bool cur_pending = false;
     bool lazy = false;
     kernels::GdnCommitLayers lazy_args{};
     bool lz_open = false;   // a lazy launch not joined yet

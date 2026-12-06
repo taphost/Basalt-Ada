@@ -1,5 +1,6 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "conversation_checked.hpp"
 
 #include <algorithm>
@@ -12,10 +13,24 @@ using conversation_detail::add;
 using conversation_detail::product;
 
 std::array<int64_t, 18> geometry_key(const ModelGeometry& g) {
-    return {g.n_embd, g.n_layers, g.qsa_interval, g.ssm_state_size, g.ssm_k_heads,
+    const auto& la = basalt::kernels::loop_adapter();
+    const int64_t layers_or_loop = la.loaded()
+        ? static_cast<int64_t>((la.digest() & 0x3fffffffffffffffULL) | (1ULL << 62))
+        : g.n_layers;
+    return {g.n_embd, layers_or_loop, g.qsa_interval, g.ssm_state_size, g.ssm_k_heads,
             g.ssm_v_heads, g.ssm_d_conv, g.ssm_conv_channels, g.ssm_value_dim,
             g.n_head, g.n_head_kv, g.head_dim, g.idx_q_heads, g.idx_key_dim,
             g.hc, g.hc_lr, g.n_expert, g.n_ff};
+}
+
+int64_t effective_n_gdn(const ModelGeometry& g) {
+    const auto& la = basalt::kernels::loop_adapter();
+    return la.loaded() ? la.n_gdn_virt() : g.n_gdn_layers();
+}
+
+int64_t effective_n_qsa(const ModelGeometry& g) {
+    const auto& la = basalt::kernels::loop_adapter();
+    return la.loaded() ? la.n_qsa_virt() : g.n_qsa_layers();
 }
 
 bool fail(std::string& error, const char* message) {
@@ -109,11 +124,13 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
     const auto key = geometry_key(g);
     for (size_t i = 0; i < key.size(); ++i)
         if (key[i] < 0 || (i != 1 && key[i] == 0)) return fail(error, "invalid model geometry");
+    const int64_t n_gdn = effective_n_gdn(g);
+    const int64_t n_qsa = effective_n_qsa(g);
     size_t recurrence = 0, convolution = 0;
     if (!product(recurrence, {(uint64_t) g.ssm_state_size, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size}) ||
         !product(convolution, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1)}) ||
         !add(recurrence, convolution) ||
-        !product(z.gdn, {(uint64_t) g.n_gdn_layers(), recurrence, sizeof(float)}) ||
+        !product(z.gdn, {(uint64_t) n_gdn, recurrence, sizeof(float)}) ||
         !product(z.ple, {basalt::kernels::NG_HIST, (uint64_t) g.hc_dim(), sizeof(float)}) ||
         !product(z.tail, {(uint64_t) (basalt::kernels::qsa_real_shapes().idx_block - 1),
                           (uint64_t) g.idx_key_dim, sizeof(float)}) ||
@@ -121,9 +138,9 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
         return fail(error, "running-state byte count overflow");
     z.block_pos = sizeof(int32_t);
     size_t total = 0;
-    if (!product(total, {(uint64_t) g.n_qsa_layers(), z.tail}) ||
-        !product(total, {(uint64_t) g.n_qsa_layers(), z.dead}) ||
-        !product(total, {(uint64_t) g.n_qsa_layers(), z.block_pos}))
+    if (!product(total, {(uint64_t) n_qsa, z.tail}) ||
+        !product(total, {(uint64_t) n_qsa, z.dead}) ||
+        !product(total, {(uint64_t) n_qsa, z.block_pos}))
         return fail(error, "indexer byte count overflow");
     return true;
 }
@@ -131,7 +148,7 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
 bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, ConversationStateSizes& z,
                                 std::string& error) {
     if (!conversation_state_sizes(g, z, error)) return false;
-    const int64_t n_gdn = g.n_gdn_layers(), n_qsa = g.n_qsa_layers();
+    const int64_t n_gdn = effective_n_gdn(g), n_qsa = effective_n_qsa(g);
     if (ss.gdn_alloc < 0 || ss.gdn_alloc > n_gdn || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 ||
         ss.qsa_ord0 > n_qsa || ss.qsa_alloc > n_qsa - ss.qsa_ord0)
         return fail(error, "invalid session layer carve");

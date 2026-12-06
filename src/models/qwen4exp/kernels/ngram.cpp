@@ -155,11 +155,24 @@ struct PleTable::Impl {
     bool locked = false;
     uint32_t rows[PLE_N_HEADS] = {};
     uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
-    static constexpr size_t kMaxPrefetch = 16;
+    // The ring holds `n_prefetch` tokens in order: token t's rows at prefetch_keys[t * 16], their bytes at
+    // prefetch_raw + t * 16 * rb. Each reader request (`n_tickets` of them) covers a run of consecutive tokens.
+    static constexpr size_t kMaxPrefetch = 64;
     size_t n_prefetch = 0;
+    size_t n_tickets = 0;
     basalt::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
-    uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
-    uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
+    uint32_t prefetch_keys[kMaxPrefetch * PLE_N_HEADS] = {};
+    uint8_t prefetch_raw[kMaxPrefetch * PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
+    /// Appends `n` tokens' rows to the ring as one reader request (`ring_mu` held, room checked by the caller).
+    void ring_issue(const uint32_t* rows, size_t n) {
+        uint32_t* keys = prefetch_keys + n_prefetch * PLE_N_HEADS;
+        std::memcpy(keys, rows, n * PLE_N_HEADS * sizeof(uint32_t));
+        prefetch_tickets[n_tickets++] = reader.issue(keys, n * PLE_N_HEADS, prefetch_raw + n_prefetch * PLE_N_HEADS * rb);
+        n_prefetch += n;
+    }
+    // where the table lies in its file (lock_in_ram)
+    std::string path;
+    uint64_t table_offset = 0;
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     int head_dim = PLE_HEAD_DIM;      // elements per row (160 for Flash-Next, 128 for Qwen4-35B)
     void decode(const uint8_t* row, float* out) const {
@@ -260,6 +273,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
+    impl_->path = gguf_path;
+    impl_->table_offset = impl_->file->data_start() + t->offset;
     if (io.mode == PleIo::Direct) {
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
         // the table can enter this process's working set or the file cache through it.
@@ -309,30 +324,50 @@ void PleTable::wait_prefetches() {
     size_t n = 0;
     {
         std::lock_guard<std::mutex> lk(impl_->ring_mu);
-        n = impl_->n_prefetch;
+        n = impl_->n_tickets;
         std::memcpy(claimed, impl_->prefetch_tickets, n * sizeof(claimed[0]));
         impl_->n_prefetch = 0;
+        impl_->n_tickets = 0;
     }
     std::string dummy;
     for (size_t i = 0; i < n; ++i) (void) impl_->reader.collect(claimed[i], dummy);
 }
 
 void PleTable::prefetch_rows(const uint32_t* rows16) {
-    if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return;
+    if (impl_->mode != PleIo::Direct) {
+        if (!impl_->locked)
+            basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
+        return;
+    }
+    if (!impl_->reader.is_open()) return;
     for (;;) {
         {
             std::lock_guard<std::mutex> lk(impl_->ring_mu);
             for (size_t i = 0; i < impl_->n_prefetch; ++i)
-                if (std::memcmp(impl_->prefetch_keys[i], rows16, sizeof(uint32_t) * PLE_N_HEADS) == 0) return;
+                if (std::memcmp(impl_->prefetch_keys + i * PLE_N_HEADS, rows16, sizeof(uint32_t) * PLE_N_HEADS) == 0) return;
             if (impl_->n_prefetch < Impl::kMaxPrefetch) {
-                const size_t slot = impl_->n_prefetch++;
-                std::memcpy(impl_->prefetch_keys[slot], rows16, sizeof(uint32_t) * PLE_N_HEADS);
-                impl_->prefetch_tickets[slot] = impl_->reader.issue(impl_->prefetch_keys[slot], PLE_N_HEADS, impl_->prefetch_raw[slot]);
+                impl_->ring_issue(rows16, 1);
                 return;
             }
         }
         wait_prefetches();    // the ring is full: drain it outside the lock, then take a slot
     }
+}
+
+void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
+    if (impl_->mode != PleIo::Direct) {
+        if (!impl_->locked)
+            basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows, n_tokens * PLE_N_HEADS);
+        return;
+    }
+    if (!impl_->reader.is_open() || n_tokens == 0 || n_tokens > Impl::kMaxPrefetch) return;
+    std::lock_guard<std::mutex> lk(impl_->ring_mu);
+    const size_t have = std::min(impl_->n_prefetch, n_tokens);
+    // The ring holds other tokens: leave it. Draining it here would wait for its reads on the caller's thread;
+    // `gather_batch` drains it and reads the window itself.
+    if (std::memcmp(impl_->prefetch_keys, rows, have * PLE_N_HEADS * sizeof(uint32_t)) != 0) return;
+    // the ring starts with the window's first tokens (drafted ones prefetched one by one): read the rest
+    if (have < n_tokens) impl_->ring_issue(rows + have * PLE_N_HEADS, n_tokens - have);
 }
 
 void PleTable::close() {
@@ -358,6 +393,20 @@ const char* PleTable::format() const {
 }
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
+uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }
+
+bool PleTable::lock_in_ram(std::string& err, const std::string& source) {
+    if (impl_->mode != PleIo::Direct) return true;
+    // staged beside the direct reader, which keeps serving until the table is in RAM and stays as it was on a failure
+    basalt::ngram::PleReader staged;
+    if (!staged.open_ram(source.empty() ? impl_->path : source, impl_->table_offset, impl_->n_rows, err, impl_->rb, /*lock=*/true)) return false;
+    wait_prefetches();
+    impl_->reader.swap(staged);   // `staged` now holds the direct reader and closes it on return
+    impl_->data = impl_->reader.ram_data();
+    impl_->locked = impl_->reader.locked();
+    impl_->mode = PleIo::Mmap;
+    return true;
+}
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 
 void PleTable::read_row(uint32_t row, float* out) const {
@@ -383,15 +432,20 @@ void PleTable::read_row(uint32_t row, float* out) const {
 
 bool PleTable::issue(const uint32_t* rows16) {
     wait_prefetches();
-    std::lock_guard<std::mutex> lk(impl_->ring_mu);
-    std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
-    if (impl_->mode == PleIo::Direct) {
-        if (impl_->pending) return false;              // one token in flight per table
-        impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
+    {
+        std::lock_guard<std::mutex> lk(impl_->ring_mu);
+        if (impl_->mode == PleIo::Direct) {
+            if (impl_->pending) return false;              // one token in flight per table
+            std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
+            impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
+            impl_->pending = true;
+            return true;
+        }
+        std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
         impl_->pending = true;
-        return true;
     }
-    impl_->pending = true;
+    if (!impl_->locked)
+        basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
     return true;
 }
 
@@ -425,7 +479,15 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
-    for (size_t i = 0; i < n; ++i) read_row(rows[i], out + i * (size_t) impl_->head_dim);
+    constexpr size_t kStep = 256;
+    for (size_t i0 = 0; i0 < n; i0 += kStep) {
+        const size_t k = std::min(kStep, n - i0);
+        if (!impl_->locked) basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows + i0, k);
+        for (size_t j = 0; j < k; ++j) {
+            const size_t i = i0 + j;
+            read_row(rows[i], out + i * (size_t) impl_->head_dim);
+        }
+    }
     return true;
 }
 
@@ -452,24 +514,20 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     {
         std::lock_guard<std::mutex> lk(impl_->ring_mu);
         if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
-        if (impl_->n_prefetch >= n_tokens && n_tokens <= Impl::kMaxPrefetch) {
-            bool exact_match = true;
-            for (size_t t = 0; t < n_tokens && exact_match; ++t)
-                exact_match = std::memcmp(impl_->prefetch_keys[t], rows + t * PLE_N_HEADS, sizeof(uint32_t) * PLE_N_HEADS) == 0;
-            if (exact_match) {
-                n_claimed = impl_->n_prefetch;
-                std::memcpy(claimed, impl_->prefetch_tickets, n_claimed * sizeof(claimed[0]));
-                impl_->n_prefetch = 0;
-            }
+        if (impl_->n_prefetch >= n_tokens &&
+            std::memcmp(impl_->prefetch_keys, rows, n_tokens * PLE_N_HEADS * sizeof(uint32_t)) == 0) {
+            n_claimed = impl_->n_tickets;
+            std::memcpy(claimed, impl_->prefetch_tickets, n_claimed * sizeof(claimed[0]));
+            impl_->n_prefetch = 0;
+            impl_->n_tickets = 0;
         }
     }
     if (n_claimed > 0) {
         bool ok = true;
         for (size_t i = 0; i < n_claimed; ++i) ok = impl_->reader.collect(claimed[i], err) && ok;
         if (!ok) return false;
-        for (size_t t = 0; t < n_tokens; ++t)
-            for (int h = 0; h < PLE_N_HEADS; ++h)
-                impl_->decode(impl_->prefetch_raw[t] + (size_t) h * impl_->rb, out + (t * PLE_N_HEADS + (size_t) h) * (size_t) impl_->head_dim);
+        for (size_t i = 0; i < n; ++i)
+            impl_->decode(impl_->prefetch_raw + i * impl_->rb, out + i * (size_t) impl_->head_dim);
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
@@ -508,6 +566,8 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
         }
         return;
     }
+    if (!impl_->locked)
+        basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
     for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * impl_->head_dim);
 }
 

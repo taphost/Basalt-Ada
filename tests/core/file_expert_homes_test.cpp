@@ -74,6 +74,7 @@ int run() {
             require(slot >= 0 && cache.fill_slot_blocking(slot, src.blob(l, e), err, (int64_t) blob), "cache fill " + err);
         }
     require(src.pin_cache_complement(cache, err, false, {}, -1, 0), err);
+    require(src.complement_whole(), "a copy of every expert outside the cache is not whole");
     require(src.reserve_exchanges(4, err), err);
 
     // an adaptive swap lands: from here the exchange table stays allocated (the case a plain emptiness guard misses)
@@ -139,6 +140,24 @@ int run() {
     require(src.homes_take({{0, 2}}, err, none), "take after the reserve is lifted: " + err);
     src.homes_abort();
     require(src.homes_bytes() == before && !src.has_resident(0, 2), "an aborted take left a region or a place");
+
+    // a budget of the experts' bytes beside wanted free places packs by the profile: whole only when every expert
+    // outside the cache was ranked and placed
+    std::vector<std::pair<int32_t, int32_t>> rank;
+    for (int64_t l = 0; l < layers; ++l)
+        for (int64_t e = held; e < experts; ++e) rank.emplace_back((int32_t) l, (int32_t) e);
+    const uint64_t complement_bytes = (uint64_t) rank.size() * blob;
+    for (const bool partial : {false, true}) {
+        FileExpertSource ranked;
+        require(ranked.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err), err);
+        ranked.set_spares(8);
+        std::vector<std::pair<int32_t, int32_t>> r = rank;
+        if (partial) r.pop_back();
+        require(ranked.pin_cache_complement(cache, err, false, {}, -1, 0, complement_bytes, &r), err);
+        require(ranked.complement_ready() && ranked.complement_whole() == !partial,
+                partial ? "a copy missing an unranked expert reported whole" : "a fully ranked copy is not whole");
+        require(ranked.has_resident(rank.back().first, rank.back().second) == !partial, "the unranked expert's place");
+    }
     return 0;
 }
 

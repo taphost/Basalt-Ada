@@ -66,6 +66,7 @@ struct Context {
     const basalt::core::QsaState* const& mtp_kv;
     basalt::core::QfnDflash2& dflash2;
     const bool& dflash2_on;
+    const uint64_t window_arena_planned;   ///< the verify window's arena the auto cache was sized for (0: not sized)
     const int64_t& n_vocab;
     std::optional<basalt::program::grammar::PackVocab>& grammar_vocab;
     basalt::core::NativeHead& native_head;

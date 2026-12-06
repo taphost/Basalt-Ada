@@ -17,6 +17,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/core/route_report.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -53,7 +54,7 @@ bool Verifier::dm_init(std::string& err) {
     DecMoe* d = new DecMoe;
     dm_ = d;
     const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = max_t_, K = ss_->k;
-    d->rings = le_ - lb_;
+    d->rings = (int) (basalt::kernels::loop_adapter().loaded() ? n_steps_ : (le_ - lb_));
     d->x_stride = (size_t) (T * N);
     d->xq_stride = (size_t) (T * (N / 32) * 36);
     bool ok = cudaMalloc((void**) &d->res0, (size_t) LE * 4) == cudaSuccess &&

@@ -117,6 +117,12 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
         else { basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str()); { code = 2; return true; } }
     }
+    else if (a == "--loop") o.loop_path = args.next("--loop");
+    else if (a == "--loop-depth") o.loop_depth = std::atoi(args.next("--loop-depth"));
+    else if (a == "--loopcd-omega") o.loopcd_omega = std::strtof(args.next("--loopcd-omega"), nullptr);
+    else if (a == "--loopcd-ref") o.loopcd_ref = args.next("--loopcd-ref");
+    else if (a == "--loopcd-outlier-thresh")
+        o.loopcd_outlier_thresh = std::strtof(args.next("--loopcd-outlier-thresh"), nullptr);
     else if (a == "--adapt-swaps") o.adapt_swaps = std::atoi(args.next("--adapt-swaps"));
     else if (a == "--peer-exclusive") { o.peer_exclusive = true; o.peer_exclusive_given = true; }
     else if (a == "--peer-adapt-swaps") o.peer_adapt_swaps = std::atoi(args.next("--peer-adapt-swaps"));

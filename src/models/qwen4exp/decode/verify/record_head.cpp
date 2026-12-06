@@ -22,7 +22,7 @@ using namespace verify_detail;
 bool Verifier::WindowRecorder::head() {
     using namespace basalt::kernels;
     // ---- the head, T columns, and the argmax of each
-    stamp(g.n_layers, 0);
+    stamp(v_.n_steps_, 0);
     {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
@@ -142,7 +142,7 @@ bool Verifier::WindowRecorder::head() {
         sp.temperature = 0.0f;
         sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
     }
-    stamp(g.n_layers, 1);
+    stamp(v_.n_steps_, 1);
     return true;
 }
 

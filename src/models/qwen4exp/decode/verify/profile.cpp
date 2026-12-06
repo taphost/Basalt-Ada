@@ -2,6 +2,7 @@
 #include "common.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -252,7 +253,8 @@ std::string DecodeEvents::report() {
 void Verifier::collect_profile() {
     const ModelGeometry& g = *g_;
     basalt::core::device_copy(prof_h_.data(), prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost);
-    const int64_t L = g.n_layers;
+    const auto& la = basalt::kernels::loop_adapter();
+    const int64_t L = n_steps_ > 0 ? n_steps_ : g.n_layers;
     auto at = [&](int64_t l, int i) { return prof_h_[(size_t) (l * kProfPer + i)]; };
     // the derived columns read stamps the hc-read kernels write themselves or the next layer's first; a slot no kernel
     // stamped is 0, so a missing or out-of-order stamp contributes nothing instead of an unsigned wrap
@@ -260,7 +262,8 @@ void Verifier::collect_profile() {
         return (from != 0 && to != 0 && to >= from) ? (double) (to - from) : 0.0;
     };
     for (int64_t l = 0; l < L; ++l) {
-        const int kind = is_qsa_layer(g, l) ? 1 : 0;
+        const int64_t phys_l = la.loaded() ? la.step(l).phys_layer : l;
+        const int kind = is_qsa_layer(g, phys_l) ? 1 : 0;
         unsigned long long prev = at(l, 0);
         for (int i = 1; i <= 24; ++i) {
             const unsigned long long x = at(l, i);

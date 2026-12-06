@@ -151,6 +151,11 @@ public:
     bool collect(float* out2560, std::string& err);
     /// Non-blocking prefetch of 16 rows for one token into the reader's row cache while the GPU is busy.
     void prefetch_rows(const uint32_t* rows16);
+    /// Non-blocking prefetch of a window's `n_tokens` tokens (16 rows each, token-major) as one reader request, so
+    /// that `gather_batch` of the same rows collects it. Tokens already at the front of the ring (prefetched one by
+    /// one) are not read again. Never waits for a read: when the ring holds other tokens, or the window is longer than
+    /// 64 tokens, it issues nothing and `gather_batch` reads the window itself.
+    void prefetch_batch(const uint32_t* rows, size_t n_tokens);
     void wait_prefetches();
     /// The rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
@@ -201,6 +206,12 @@ public:
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
     std::string io_report() const;
     PleIo mode() const;
+    /// The table's bytes (rows x row bytes).
+    uint64_t table_bytes() const;
+    /// Direct mode, with no read in flight: moves the table into RAM as `--ple-io ram` opens it (Mmap mode, locked).
+    /// The table is staged beside the direct reader; false with `err` when staging fails, the table then reading
+    /// direct as before.  `source`: the file the rows are staged from, for tests (empty: the table's own file).
+    bool lock_in_ram(std::string& err, const std::string& source = "");
 
 private:
     struct Impl;

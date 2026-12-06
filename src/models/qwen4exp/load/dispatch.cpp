@@ -145,6 +145,8 @@ int dispatch(Context& context) {
     }
     if (!o.serve) report_expert_tiers();
     if (o.serve) {
+        // read before the declaration below: inside its initializer `context` names the serve context itself
+        const uint64_t window_arena_planned = context.window_arena_planned;
         basalt::models::qwen4exp::serve::Context context{
             .o = o,
             .ppl_base = ppl_base,
@@ -186,6 +188,7 @@ int dispatch(Context& context) {
             .mtp_kv = mtp_kv,
             .dflash2 = dflash2,
             .dflash2_on = dflash2_on,
+            .window_arena_planned = window_arena_planned,
             .n_vocab = n_vocab,
             .grammar_vocab = grammar_vocab,
             .native_head = native_head,

@@ -4,17 +4,14 @@
 #pragma once
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/platform/dynlib.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
-#include <array>
-#include <atomic>
 #include <cstddef>
-#include <cstdint>
-#include <cstdlib>
-#include <cstring>
 
 namespace basalt::core {
 
@@ -29,55 +26,59 @@ inline bool current_device_integrated() {
     return integrated != 0;
 }
 
-/// cudaMemGetInfo, with an integrated GPU's free memory as the host's MemAvailable (at most the total),
-/// and on Windows WDDM discrete GPUs capped by DXGI LOCAL (Budget - CurrentUsage) to prevent silent shared-RAM paging.
+/// The current device's memory as NVML reports it; false where NVML gives it no size.
+inline bool nvml_device_memory(size_t& free_bytes, size_t& total_bytes) {
+    static const basalt::platform::DynLib lib = basalt::platform::DynLib::open_nvml();
+    static const auto init = lib.sym<int (*)()>("nvmlInit_v2");
+    static const bool ready = init != nullptr && init() == 0;
+    const auto by_bus = lib.sym<int (*)(const char*, void**)>("nvmlDeviceGetHandleByPciBusId_v2");
+    const auto mem = lib.sym<int (*)(void*, unsigned long long*)>("nvmlDeviceGetMemoryInfo");
+    int d = 0;
+    char bus[32] = {};
+    void* h = nullptr;
+    unsigned long long m[3] = {};   // nvmlMemory_t: total, free, used
+    if (!ready || !by_bus || !mem || cudaGetDevice(&d) != cudaSuccess || cudaDeviceGetPCIBusId(bus, (int) sizeof bus, d) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (by_bus(bus, &h) != 0 || mem(h, m) != 0 || m[0] == 0) return false;
+    total_bytes = (size_t) m[0];
+    free_bytes = (size_t) m[1];
+    return true;
+}
+
+/// cudaMemGetInfo, with an integrated GPU's free memory as the host's MemAvailable (at most the total).
+///
+/// An integrated GPU's memory is the machine's. Its driver reports MemFree as free, so the page cache counts as
+/// used: right after a large download or file read it reports little free while most of the memory is available, and
+/// every plan refuses. Its allocations take page cache back on demand, so MemAvailable is what a plan can spend.
+///
+/// A discrete card whose driver pages device memory out to system memory reports a per-process runtime budget rather
+/// than the card's own free memory: it can underreport an idle card by the fallback reserve and overreport when other
+/// processes already hold VRAM. NVML reports the card's own free memory, so that reading, at most the total, is what a
+/// plan can spend; without NVML, and everywhere else, the card is reported as the runtime reports it.
+///
+/// An integrated GPU with a carve-out of its own, which the OS does not see, has its size in NVML: cudaMemGetInfo adds
+/// a shared segment of the OS's RAM to it and leaves out what the virtual memory API maps, so each figure is at most NVML's.
 inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
     const cudaError_t e = cudaMemGetInfo(free_bytes, total_bytes);
     if (e != cudaSuccess) return e;
-    if (current_device_integrated()) {
-        *free_bytes = std::min(*total_bytes, std::max<size_t>(*free_bytes, (size_t) basalt::platform::available_memory()));
-        return e;
-    }
-#if defined(_WIN32)
-    static const bool wddm_budget_on = [] {
-        const char* v = std::getenv("BASALT_WDDM_BUDGET");
-        return !(v && v[0] == '0');
-    }();
-    if (wddm_budget_on && free_bytes) {
-        struct LuidEntry {
-            std::atomic<int> state{0};  // 0=unchecked, 1=init, 2=ready, -1=none
-            char luid[8]{};
-            uint32_t mask = 0;
-        };
-        static std::array<LuidEntry, 64> luids;
-        int d = 0;
-        if (cudaGetDevice(&d) == cudaSuccess && d >= 0 && d < 64) {
-            LuidEntry& ent = luids[(size_t) d];
-            int st = ent.state.load(std::memory_order_acquire);
-            if (st == 0) {
-                int expected = 0;
-                if (ent.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-                    cudaDeviceProp p{};
-                    if (cudaGetDeviceProperties(&p, d) == cudaSuccess && p.luidDeviceNodeMask != 0) {
-                        std::memcpy(ent.luid, p.luid, sizeof(ent.luid));
-                        ent.mask = (uint32_t) p.luidDeviceNodeMask;
-                        ent.state.store(2, std::memory_order_release);
-                    } else {
-                        (void) cudaGetLastError();
-                        ent.state.store(-1, std::memory_order_release);
-                    }
-                }
-                while ((st = ent.state.load(std::memory_order_acquire)) == 1) {}
-            }
-            if (st == 2) {
-                uint64_t dxgi_free = 0;
-                if (basalt::platform::gpu_local_free_budget(ent.luid, ent.mask, dxgi_free)) {
-                    *free_bytes = std::min<size_t>(*free_bytes, (size_t) dxgi_free);
-                }
+    if (!current_device_integrated()) {
+        if (basalt::platform::gpu_memory_pages()) {
+            size_t nvml_free = 0, nvml_total = 0;
+            if (nvml_device_memory(nvml_free, nvml_total)) {
+                *free_bytes = std::min(nvml_free, *total_bytes);
             }
         }
+        return e;
     }
-#endif
+    size_t own_free = 0, own_total = 0;
+    if (nvml_device_memory(own_free, own_total)) {
+        *total_bytes = std::min(*total_bytes, own_total);
+        *free_bytes = std::min({*free_bytes, own_free, *total_bytes});
+        return e;
+    }
+    *free_bytes = std::min(*total_bytes, std::max<size_t>(*free_bytes, (size_t) basalt::platform::available_memory()));
     return e;
 }
 

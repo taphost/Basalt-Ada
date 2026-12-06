@@ -54,6 +54,28 @@ Flow Request::decode_loop(B& b) {
         if (p + T > runtime_.o.max_context) break;
         window[0] = x;
         if constexpr (kSpec) b.fill_drafts(T, from_sfx);
+        bool from_grammar = false;
+        int n_neural = from_sfx ? 0 : (T - 1);
+        if constexpr (kSpec) {
+            if (gguard != nullptr && gguard->on() && !first_window && ppl == nullptr && !b.window_held() &&
+                !(b.is_tree_draft() && !from_sfx)) {
+                const int most = (int) std::min<int64_t>((int64_t) b.max_window(), runtime_.o.max_context - p);
+                if (most >= 2) {
+                    const int n_in = T - 1;
+                    const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, max_new - produced_n - 1));
+                    const bool allow_extend = from_sfx || req_sp.greedy || req_temperature <= 0.0f;
+                    const int max_extend_kept = allow_extend ? b.grammar_extend_limit(n_in, from_sfx, sfx_match) : 0;
+                    const auto gr = gguard->refine_drafts(window.data() + 1, n_in, cap, b.can_grammar_draft(),
+                                                          allow_extend, true, max_extend_kept);
+                    if (gr.pruned || gr.added) {
+                        T = gr.n + 1;
+                        from_grammar = true;
+                        if (!from_sfx) n_neural = gr.kept;
+                        b.note_grammar_draft(gr.pruned, gr.added);
+                    }
+                }
+            }
+        }
         if (e0 > 0)
             for (int i = 1; i < T; ++i) window[(size_t) i] = (int32_t) ids[(size_t) (p + i)];
         if (ppl != nullptr)
@@ -73,7 +95,7 @@ Flow Request::decode_loop(B& b) {
         b.mark_before_run();
         runtime_.stats_lookups_begin();
         typename B::TierStep tier(b);
-        tier.before_window(T, e0, from_sfx);
+        tier.before_window(T, e0, from_sfx || from_grammar);
         const Clock::time_point tw0 = Clock::now();
         const bool ran = b.run_window(T, e0, TB);
         const bool paired = TB > 0;
@@ -91,11 +113,20 @@ Flow Request::decode_loop(B& b) {
         } else if constexpr (kSpec) {
             a = b.accept_drafts(T);
         }
-        if (gguard != nullptr && gguard->on()) {
-            // the first generated token the grammar refuses is drawn again under the grammar's mask, and the window
-            // ends there; with no token allowed at all the reply ends after this window, as an error
-            const int miss = gguard->scan(outv.data(), a + 1, e0);
-            if (miss >= 0) {
+        int emit_a = a;   // last row whose pick is emitted (< e0 if grammar hits a dead end on row e0)
+        if (gguard != nullptr && gguard->on() && ppl == nullptr) {
+            bool cont_ok = false;
+            if constexpr (kSpec) cont_ok = e0 == 0 && b.can_continue_after_redraw(req_sp.greedy || req_temperature <= 0.0f);
+            int scan_from = e0;
+            bool first_scan = true;
+            while (scan_from <= a) {
+                // Only scan picks this window would actually emit (stopping at max_new or the first EOS).
+                const ReplyRows pre = reply_rows(outv.data(), e0, a, produced_n, max_new, eos_ids, false);
+                const int scan_rows = e0 + pre.emit;
+                if (scan_from >= scan_rows) break;
+                const int miss = gguard->scan(outv.data(), scan_rows, scan_from, first_scan);
+                first_scan = false;
+                if (miss < 0) break;
                 int32_t gtok = 0;
                 const basalt::program::grammar::Redraw verdict = gguard->redraw(
                     req_bias,
@@ -109,21 +140,34 @@ Flow Request::decode_loop(B& b) {
                     std::printf("ERR %s\n", runtime_.err.empty() ? "the masked draw failed" : runtime_.err.c_str());
                     return Flow::error;
                 }
-                if (verdict == basalt::program::grammar::Redraw::dead) grammar_dead = true;
-                else outv[(size_t) miss] = gtok;
-                a = miss;
+                if (verdict == basalt::program::grammar::Redraw::dead) {
+                    grammar_dead = true;
+                    emit_a = miss - 1;
+                    a = std::max(e0, miss - 1);
+                    break;
+                }
+                outv[(size_t) miss] = gtok;
+                emit_a = a = miss;
                 ++grammar_resamples;
+                const ReplyRows cur_rr = reply_rows(outv.data(), e0, miss, produced_n, max_new, eos_ids, false);
+                if (!cont_ok || miss + 1 >= T || window[(size_t) miss + 1] != gtok || cur_rr.ends ||
+                    produced_n + cur_rr.emit >= max_new)
+                    break;
+                a = miss + 1;
+                while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                emit_a = a;
+                scan_from = miss + 1;
             }
         }
-        if (req_logprobs >= 0 && ppl == nullptr) {   // the picks are final: read their rows before the commit
+        if (req_logprobs >= 0 && ppl == nullptr && emit_a >= e0) {   // the picks are final: read their rows before the commit
             constexpr int S = basalt::kernels::kLogprobStride;
-            lp_rows.resize((size_t) (a + 1 - e0) * S);
-            lp_fields.assign((size_t) a + 1, std::string());
-            if (!b.row_logprobs(e0, a + 1 - e0, outv.data() + e0, req_logprobs, lp_rows.data())) {
+            lp_rows.resize((size_t) (emit_a + 1 - e0) * S);
+            lp_fields.assign((size_t) emit_a + 1, std::string());
+            if (!b.row_logprobs(e0, emit_a + 1 - e0, outv.data() + e0, req_logprobs, lp_rows.data())) {
                 std::printf("ERR logprobs: the head logits read failed\n");
                 return Flow::error;
             }
-            for (int i = e0; i <= a; ++i)
+            for (int i = e0; i <= emit_a; ++i)
                 lp_fields[(size_t) i] = logprob_fields(lp_rows.data() + (size_t) (i - e0) * S, outv[(size_t) i], req_logprobs);
         }
         if (ppl != nullptr) {   // every row scored and committed
@@ -139,7 +183,7 @@ Flow Request::decode_loop(B& b) {
         }
         bool hold = false;
         if constexpr (kSpec) {
-            if (!b.after_accept(T, a, e0, from_sfx, held_run, paired, hold)) {
+            if (!b.after_accept(T, a, e0, from_sfx, from_grammar, held_run, paired, hold)) {
                 std::printf("ERR %s\n", runtime_.err.c_str());
                 return Flow::error;
             }
@@ -147,11 +191,12 @@ Flow Request::decode_loop(B& b) {
         const Clock::time_point tw1 = Clock::now();
         // the picks this window sends and the rows it keeps: a window that ends the reply keeps no row past its
         // last pick, and that pick is the next token, as at any window's end
-        const ReplyRows rr = reply_rows(outv.data(), e0, a, produced_n, max_new, eos_ids, ppl != nullptr);
-        const int keep = rr.keep;
+        const ReplyRows rr = emit_a >= e0 ? reply_rows(outv.data(), e0, emit_a, produced_n, max_new, eos_ids, ppl != nullptr)
+                                          : ReplyRows{0, true, e0};
+        const int keep = grammar_dead ? std::max(e0 + 1, rr.keep) : rr.keep;
         // the draft launches first; the commit, the adaptive round and the output go in its shadow
-        const bool will_draft = !rr.ends && produced_n + rr.emit < max_new;
-        if constexpr (kSpec) b.note_draft_probs(from_sfx);
+        const bool will_draft = !grammar_dead && !rr.ends && produced_n + rr.emit < max_new;
+        if constexpr (kSpec) b.note_draft_probs(from_sfx, n_neural);
         b.stamp_before_commit();
         if (!hold && !b.commit(keep, runtime_.err, 2)) {
             std::printf("ERR %s\n", runtime_.err.c_str());
@@ -168,7 +213,7 @@ Flow Request::decode_loop(B& b) {
             after_ran = true;
             commit_ok = hold ? true : b.commit(keep, cerr, 1);
             if (!hold) tier.after_commit();
-            for (int i = e0; i <= a && produced_n < max_new && !eos; ++i) {
+            for (int i = e0; i <= emit_a && produced_n < max_new && !eos; ++i) {
                 if (req_logprobs >= 0 && ppl == nullptr) std::printf("P%s\n", lp_fields[(size_t) i].c_str());
                 std::printf("T %d\n", (int) outv[(size_t) i]);
                 basalt::core::progress_beat();
@@ -184,11 +229,11 @@ Flow Request::decode_loop(B& b) {
         const Clock::time_point tw2 = Clock::now();
         bool drafted = true;
         if constexpr (kSpec) {
-            drafted = b.draft_next(T, a, e0, TB, from_sfx, hold, will_draft, after_launch);
+            drafted = b.draft_next(T, a, e0, TB, from_sfx || from_grammar, hold, will_draft, after_launch);
             if (!drafted && b.draft_fatal()) return Flow::error;
         }
         if (!after_ran) after_launch();
-        b.window_timing(T, a, from_sfx, round0, tw0, tw1, tw2);
+        b.window_timing(T, a, from_sfx || from_grammar, round0, tw0, tw1, tw2);
         tier.finish();
         runtime_.stats_window(slot_b, T - 1 - e0, a - e0, (int) (produced_n - sent0));
         runtime_.stats_lookups_end();
@@ -207,7 +252,7 @@ Flow Request::decode_loop(B& b) {
             return Flow::error;
         }
         if constexpr (kSpec) {
-            if (timed_round && !eos) b.observe_policy(from_sfx, T, a, sfx_match, round0);
+            if (timed_round && !eos && !grammar_dead) b.observe_policy(from_sfx, from_grammar, n_neural, T, a, sfx_match, round0);
         }
         b.mark_loop_end();
         if (eos) { finish = "stop"; break; }
@@ -219,9 +264,11 @@ Flow Request::decode_loop(B& b) {
         b.stamp_loop_end();
     }
     if (gguard != nullptr)
-        basalt::log::info("basalt grammar", "%lld windows checked, %lld masked resamples, %.3f ms in grammar code (%.2f us/window)",
-                     (long long) gguard->windows(), (long long) grammar_resamples, gguard->ms(),
-                     gguard->windows() > 0 ? gguard->ms() * 1000.0 / (double) gguard->windows() : 0.0);
+        basalt::log::info("basalt grammar",
+                          "%lld windows checked, %lld masked resamples, %lld drafts pruned, %lld forced, %.3f ms in grammar code (%.2f us/window)",
+                          (long long) gguard->windows(), (long long) grammar_resamples,
+                          (long long) gguard->drafts_pruned(), (long long) gguard->drafts_proposed(), gguard->ms(),
+                          gguard->windows() > 0 ? gguard->ms() * 1000.0 / (double) gguard->windows() : 0.0);
     b.decode_end();
     if (ppl != nullptr && !ppl->finish(runtime_.err)) {
         std::printf("ERR %s\n", runtime_.err.c_str());

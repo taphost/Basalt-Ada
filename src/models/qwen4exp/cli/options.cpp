@@ -71,7 +71,7 @@ std::optional<int> prepare_input_options(Options& o) {
         return 2;
     }
 
-    if ((o.ple_io != "direct" && o.ple_io != "ram") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
+    if ((o.ple_io != "direct" && o.ple_io != "ram" && o.ple_io != "auto") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
         o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
         basalt::log::error("basalt generate", "invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us");
         return 2;
@@ -129,6 +129,42 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
                              "session, which a layer split does not have; run them on one GPU (--gpu 0)");
         return 2;
     }
+    if (!o.loop_path.empty()) {
+        if (o.loopcd_ref != "first" && o.loopcd_ref != "penult") {
+            basalt::log::error("basalt generate", "--loopcd-ref must be 'first' or 'penult', got '%s'",
+                               o.loopcd_ref.c_str());
+            return 2;
+        }
+        if (!std::isfinite(o.loopcd_omega)) {
+            basalt::log::error("basalt generate", "--loopcd-omega must be finite");
+            return 2;
+        }
+        if (!std::isfinite(o.loopcd_outlier_thresh) || o.loopcd_outlier_thresh < 0.0f) {
+            basalt::log::error("basalt generate", "--loopcd-outlier-thresh must be finite and >= 0");
+            return 2;
+        }
+        if (o.loop_depth != 0 && o.loop_depth < 2) {
+            basalt::log::error("basalt generate", "--loop-depth must be >= 2 (or 0 for adapter default)");
+            return 2;
+        }
+        if (multi_gpu || o.gpus.mode == basalt::program::GpuMode::Split || o.gpus.diag_same) {
+            basalt::log::error("basalt generate", "--loop currently requires single-GPU execution without layer split");
+            return 2;
+        }
+        if (o.batch > 0) {
+            basalt::log::error("basalt generate", "--loop does not support --batch > 0 yet");
+            return 2;
+        }
+        if (o.no_capture || o.gpu_only_full || o.gpu_stages || o.stage_timing || o.graph_only || o.no_pool) {
+            basalt::log::error("basalt generate", "--loop does not support --no-capture, --gpu-only-full, "
+                               "--gpu-stages, --stage-timing, --graph-only, or --no-pool");
+            return 2;
+        }
+        if (!o.serve && o.prefill_chunk <= 0 && o.tokens.size() > 1) {
+            basalt::log::error("basalt generate", "--loop with multi-token CLI prompt requires batched --prefill");
+            return 2;
+        }
+    }
 
     return std::nullopt;
 }
@@ -146,9 +182,9 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 }
 
 bool normalize_speculation_options(Options& o) {
-    // --serve with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and every step
-    // is a one-token window through the verify path.
-    const bool no_spec = o.serve && o.spec < 2;
+    // --serve (or --loop) with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and
+    // every step is a one-token window through the verify path.
+    const bool no_spec = (o.serve || !o.loop_path.empty()) && o.spec < 2;
     if (no_spec) {
         o.spec = 1;   // one-token windows; the verifier is still sized for 2 or more tokens
         o.suffix_draft = 0;

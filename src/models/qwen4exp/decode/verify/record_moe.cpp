@@ -23,10 +23,11 @@ namespace basalt::core {
 using namespace verify_detail;
 
 // post(l, group): experts, combine
-bool Verifier::WindowRecorder::post(int64_t l) {
+bool Verifier::WindowRecorder::post(int64_t step) {
     using namespace basalt::kernels;
+    const int64_t l = step_phys(step);
     const int n = T;
-    const uint32_t ring = (uint32_t) (l - v_.lb_ + 1);
+    const uint32_t ring = (uint32_t) (step - step_lo + 1);
     const int64_t cap = (int64_t) n * K, capx = (int64_t) v_.max_t_ * K;
     int32_t* pl = v_.plan_;
     const int32_t* p_counts = pl;
@@ -50,21 +51,22 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                               v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
     };
     if (dm) {   // CUDA0's entries straight into their parts rows; the other tiers are read by the combine
-        stamp(l, 19);
+        stamp(cur_step, 19);
         const auto& f = lay.fmt[(size_t) l];
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
         DmPlan* P = v_.dm_->plan;
         // the next GDN layer's commit (and later ones while this layer waits for the CPU), and the next layer's
         // projection weights into L2 while this layer's combine waits
-        const bool lz_next = lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || is_qsa_layer(g, l + 1));
+        const int64_t next_l = step + 1 < step_hi ? step_phys(step + 1) : -1;
+        const bool lz_next = lazy && step + 1 < step_hi && (lazy_layer(step + 1) || is_qsa_layer(g, next_l));
         if (lz_next) {
             GdnLazyPf pf;
             {
-                const LayerView nv(wt, l + 1);
+                const LayerView nv(wt, next_l);
                 const char* names_gdn[] = {"attn_qkv.weight", "attn_gate.weight", "ssm_out.weight"};
                 const char* names_qsa[] = {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight",
                                            "indexer.k_proj.weight", "attn_output.weight"};
-                const bool qsa = is_qsa_layer(g, l + 1);
+                const bool qsa = is_qsa_layer(g, next_l);
                 const int nr = qsa ? 6 : 3;
                 int r = 0;
                 auto add = [&](const void* p, uint64_t b) {
@@ -108,7 +110,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             ga.plan = P; ga.xq = v_.nat_xq_;
             { ga.ring_on = true; ga.ring = glue_ring; }
             if (v_.dm_->landed_pin != nullptr) {
-                ga.landed = v_.dm_->landed + (l - v_.lb_);
+                ga.landed = v_.dm_->landed + (step - step_lo);
                 ga.landed_need = v_.dm_->landed + v_.dm_->rings;
                 ga.landed_stop = v_.dm_->m_w + 60;
             }
@@ -128,13 +130,13 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, v_.nat_xq_,
                                   v_.hit_scratch_, parts_out, cs, kPcieGroupRows);
         }
-        stamp(l, 20);
-        stamp(l, 21);
-        stamp(l, 22);
+        stamp(cur_step, 20);
+        stamp(cur_step, 21);
+        stamp(cur_step, 22);
     } else if (v_.ar_on()) {
-        stamp(l, 19);
+        stamp(cur_step, 19);
         grouped(p_ptr, p_start, p_counts, 0, parts_out);
-        stamp(l, 20);
+        stamp(cur_step, 20);
     } else {
         if (v_.device_plan_) {   // skipped when the device planned this group (all its experts resident)
             wait_flag_ge_or(v_.m_flagA_, ring, v_.skip_, cs);
@@ -143,9 +145,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             wait_flag_ge(v_.m_flagA_, ring, cs);                  // the pool published this group's GPU plan
             copy_i32_from_mapped(pl, v_.m_plan_, v_.plan_i32_, cs);
         }
-        stamp(l, 19);
+        stamp(cur_step, 19);
         grouped(p_ptr, p_start, p_counts, 0, hit_out);
-        stamp(l, 20);
+        stamp(cur_step, 20);
         if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
         else wait_flag_ge(v_.m_flagB_, ring, cs);                 // the PCIe groups are planned
         {   // stage them with a copy kernel, then point at staging
@@ -154,18 +156,18 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
             rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
         }
-        stamp(l, 21);
+        stamp(cur_step, 21);
         // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (none when the
         // share is 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
         grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);
-        stamp(l, 22);
+        stamp(cur_step, 22);
         if (v_.device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
             wait_flag_ge_or(v_.m_flag_, ring, v_.skip_, cs);
             copy_or_zero_from_mapped(parts_out, v_.m_ymiss_, (long long) n * K * N,
                                      v_.skip_, ring, cs);
         } else {
             wait_flag_ge(v_.m_flag_, ring, cs);               // the CPU's share is in the mapped rows
-            stamp(l, 23);
+            stamp(cur_step, 23);
             // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
             copy_rows_from_mapped(parts_out, v_.m_ymiss_, (int64_t) n * K, N,
                                   p_dst, p_counts + 1, cs);
@@ -186,7 +188,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             PdlScope pw(false);
             dec_moe_wait(v_.dm_->plan, v_.dm_->m_w + 16, v_.m_flag_, ring, cs, v_.dm_->wstat, (int) l, true, dm_tag);
         }   // true: the combine is the wait's programmatic dependent
-        stamp(l, 23);
+        stamp(cur_step, 23);
         try {
             dec_moe_combine(v_.parts_, v_.dm_->m_rows, v_.m_ymiss_, v_.dm_->plan, v_.w_, v_.shared_, v_.bo_, N, K, n, nullptr, nullptr,
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
@@ -202,14 +204,20 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         mb.weights = v_.w_ + t * K; mb.shared = v_.shared_ + t * N;
         if (!moe_combine_parts(g, l, K, mb, v_.parts_ + (size_t) t * K * N, v_.bo_ + t * N, cs, err)) return false;
     }
-    stamp(l, 24);
-    if (l == g.n_layers - 1) {
+    stamp(cur_step, 24);
+    if (step == step_hi - 1 && v_.le_ >= g.n_layers) {
         if (!fuse_head_gr) {
             for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
             if (cvec().covers(l)) cvec_apply(Rt(0), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+            cur_pending = false;
+        } else {
+            cur_pending = true;
         }
     } else if (cvec().covers(l)) {
         cvec_apply(Rt(0), l, n, HC * N, v_.bo_, N, v_.inj2_, HC, true, cs);
+        cur_pending = false;
+    } else {
+        cur_pending = true;
     }
     return true;
 }

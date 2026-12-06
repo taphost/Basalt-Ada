@@ -2,6 +2,7 @@
 #include "basalt/ngram/ple_reader.hpp"
 
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/spin_wait.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -37,6 +38,7 @@ namespace {
 constexpr size_t LATENCY_RING = 65536;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
+constexpr double COLLECT_SPIN_US = 2000;   // how long `collect` spins before it sleeps on the condition variable
 
 /// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
 struct RowCache {
@@ -102,7 +104,9 @@ struct TicketState {
 // THREADING. One worker thread owns every DirectFile call: it submits queued jobs
 // and reaps completions, so `issue` on the caller's thread only builds jobs and wakes it (the per-read call
 // cost stays off the host loop). `mu` guards everything below except `file`, which only the worker touches
-// (plus `wake`, which is thread-safe).
+// (plus `wake`, which is thread-safe), and `done_gen`. The worker holds `mu` only for bookkeeping: it moves queued
+// jobs into slots under it and submits them without it, so an `issue` or `collect` never waits out the submissions.
+// A slot taken from `free_slots` belongs to the worker until it returns it there.
 struct PleReader::Impl {
     DirectFile file;
     std::optional<platform::MappedFile> mapped;
@@ -136,9 +140,21 @@ struct PleReader::Impl {
     std::mutex mu;
     std::condition_variable cv_work;      // worker: there is something to submit
     std::condition_variable cv_done;      // collectors: a ticket may have completed
+    std::atomic<uint64_t> done_gen{0};    // bumped with every cv_done signal, for collectors that spin
     std::thread worker;
+    struct Sent {
+        uint32_t slot;
+        bool ok;
+        double submit_us;
+    };
+    std::vector<Sent> sending;            // the worker's batch of slots being submitted
 
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * PAGE; }
+    /// Tells collectors that a ticket may have completed or the reader failed (`mu` held or not).
+    void signal_done() {
+        done_gen.fetch_add(1, std::memory_order_release);
+        cv_done.notify_all();
+    }
     bool busy() const { return free_slots.size() < max_inflight || !delayed.empty(); }
 
     void cancel_queued() {
@@ -155,36 +171,58 @@ struct PleReader::Impl {
         else stats.read_us[ring_pos++ % LATENCY_RING] = (float) us;
     }
 
-    bool pump() {
+    /// Moves queued jobs into free slots and submits them, holding `lk` (on `mu`) only to take the slots and to
+    /// account for the outcome. After a read that cannot go out the reader fails and takes no more work; a
+    /// keep-alive read that cannot go out only turns the keep-alive off.
+    void submit_queued(std::unique_lock<std::mutex>& lk) {
+        sending.clear();
         while (!queue.empty() && !free_slots.empty()) {
             const uint32_t s = free_slots.back();
             free_slots.pop_back();
             inflight[s] = std::move(queue.front());
             queue.pop_front();
-            Job& j = inflight[s];
+            sending.push_back(Sent{s, false, 0.0});
+        }
+        if (sending.empty()) return;
+        lk.unlock();
+        std::string serr;
+        bool row_failed = false;
+        for (Sent& x : sending) {
+            if (row_failed) break;                 // the rest stay unsent
+            Job& j = inflight[x.slot];
             j.issued_us = now_us();
-            std::string kerr;             // a keep-alive read that cannot go out must not fail the reader
-            if (!file.submit(j.offset, slot_buf(s), PAGE, s, j.keepalive ? kerr : error)) {
-                if (j.keepalive) {                 // no more of them: the SSD may sleep as before
-                    keep_us = 0;
-                    j.keepalive = false;
-                    free_slots.push_back(s);
-                    continue;
+            std::string kerr;
+            x.ok = file.submit(j.offset, slot_buf(x.slot), PAGE, x.slot, j.keepalive ? kerr : serr);
+            x.submit_us = now_us() - j.issued_us;
+            if (!x.ok && !j.keepalive) row_failed = true;
+        }
+        lk.lock();
+        for (const Sent& x : sending) {
+            Job& j = inflight[x.slot];
+            if (x.ok) {
+                last_read_us = std::max(last_read_us, j.issued_us);
+                if (!j.keepalive) {                // a keep-alive read counts when it completes (`finish`)
+                    stats.submit_us += x.submit_us;
+                    ++stats.reads;
                 }
+                continue;
+            }
+            if (j.keepalive) {                     // no more of them: the SSD may sleep as before
+                keep_us = 0;
+                j.keepalive = false;
+            } else {
                 j.uses.clear();
                 auto it = tickets.find(j.ticket);
                 if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
-                free_slots.push_back(s);
-                cancel_queued();
-                return false;
             }
-            last_read_us = j.issued_us;
-            if (!j.keepalive) {                    // a keep-alive read counts when it completes (`finish`)
-                stats.submit_us += now_us() - j.issued_us;
-                ++stats.reads;
-            }
+            free_slots.push_back(x.slot);
         }
-        return true;
+        sending.clear();
+        if (row_failed) {
+            if (error.empty()) error = serr.empty() ? "PleReader: submit failed" : serr;
+            cancel_queued();
+            signal_done();
+        }
     }
 
     /// When the next keep-alive read is due, or < 0 when none is: it is off, the reader failed, or no rows
@@ -223,7 +261,7 @@ struct PleReader::Impl {
             }
             j.keepalive = false;
             free_slots.push_back(s);
-            return error.empty() ? pump() : true;
+            return true;
         }
         if (!c.ok) {
             error = "PleReader: a table read failed";
@@ -256,7 +294,7 @@ struct PleReader::Impl {
         if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
         j.uses.clear();
         free_slots.push_back(s);
-        return error.empty() ? pump() : true;
+        return true;
     }
 
     /// Completions (or wake packets) just returned by `file.wait`, applying fault injection.
@@ -306,13 +344,16 @@ struct PleReader::Impl {
                 else cv_work.wait_for(lk, std::chrono::microseconds(std::max<int64_t>(1000, (int64_t) (due - now))));
             }
             if (stop && !busy()) break;
-            if (error.empty() && !pump() && error.empty()) error = "PleReader: submit failed";
-            if (!delayed.empty() && !release_delayed() && error.empty()) error = "PleReader: read failed";
+            if (error.empty()) submit_queued(lk);
+            if (!delayed.empty()) {
+                if (!release_delayed() && error.empty()) error = "PleReader: read failed";
+                signal_done();
+            }
             if (!error.empty()) {
-                cv_done.notify_all();
+                signal_done();
                 if (!busy()) { cv_work.wait(lk, [&] { return stop; }); break; }
             }
-            if (!busy()) { cv_done.notify_all(); continue; }
+            if (!busy()) { signal_done(); continue; }
             // Block in the port WITHOUT the lock, so `issue` can queue work; `issue` wakes us with a packet.
             const int timeout = delayed.empty() ? -1 : 0;
             lk.unlock();
@@ -320,7 +361,7 @@ struct PleReader::Impl {
             const int n = file.wait(got, 64, timeout);
             lk.lock();
             if (!process(got, n) && error.empty()) error = "PleReader: read failed";
-            cv_done.notify_all();
+            signal_done();
         }
     }
 };
@@ -362,7 +403,8 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->stop = false;
     {
         try {
-            impl_->worker = std::thread([this] { impl_->worker_loop(); });
+            Impl* m = impl_;   // the worker keeps its own state when the reader is swapped
+            impl_->worker = std::thread([m] { m->worker_loop(); });
         } catch (const std::exception& e) {
             err = std::string("PleReader: cannot create I/O worker: ") + e.what();
             close();
@@ -435,6 +477,8 @@ void PleReader::lock_ram() {
     prog.finish();
 }
 
+void PleReader::swap(PleReader& other) noexcept { std::swap(impl_, other.impl_); }
+
 void PleReader::close() {
     Impl& m = *impl_;
     if (m.worker.joinable()) {
@@ -482,6 +526,25 @@ bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open(
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 bool PleReader::locked() const { return impl_->locked; }
 uint64_t PleReader::ram_bytes() const { return impl_->ram_mode ? impl_->n_rows * (uint64_t) impl_->row_bytes : 0; }
+const uint8_t* PleReader::ram_data() const { return impl_->ram_mode ? impl_->mapped_data : nullptr; }
+
+void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_bytes, const uint32_t* rows, size_t count) {
+    if (base == nullptr || rows == nullptr || row_bytes == 0 || count == 0) return;
+    constexpr size_t kBatch = 256;
+    const void* addrs[kBatch];
+    uint64_t sizes[kBatch];
+    size_t m = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (rows[i] >= n_rows) continue;
+        addrs[m] = base + (uint64_t) rows[i] * row_bytes;
+        sizes[m] = row_bytes;
+        if (++m == kBatch) {
+            platform::advise_willneed(addrs, sizes, m);
+            m = 0;
+        }
+    }
+    if (m > 0) platform::advise_willneed(addrs, sizes, m);
+}
 
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
     Impl& m = *impl_;
@@ -489,10 +552,16 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         const uint32_t rb = m.row_bytes;
         const uint64_t nr = m.n_rows;
         const uint8_t* base = m.mapped_data;
-        for (size_t i = 0; i < n; ++i) {
-            uint8_t* dst = out_raw + i * rb;
-            if (rows[i] >= nr) std::memset(dst, 0, rb);
-            else std::memcpy(dst, base + (uint64_t) rows[i] * rb, rb);
+        constexpr size_t kStep = 256;
+        for (size_t i0 = 0; i0 < n; i0 += kStep) {
+            const size_t k = std::min(kStep, n - i0);
+            if (!m.locked) prefetch_mapped_rows(base, nr, rb, rows + i0, k);
+            for (size_t j = 0; j < k; ++j) {
+                const size_t i = i0 + j;
+                uint8_t* dst = out_raw + i * rb;
+                if (rows[i] >= nr) std::memset(dst, 0, rb);
+                else std::memcpy(dst, base + (uint64_t) rows[i] * rb, rb);
+            }
         }
         std::lock_guard<std::mutex> lk(m.mu);
         const uint32_t id = m.next_ticket++;
@@ -579,12 +648,14 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     std::vector<Job> jobs;
     jobs.reserve(std::min(pages, kBatch));
     bool first_batch = true;
+    const uint64_t dedup = miss.size() - heads;
     auto flush = [&](bool last) {
         lk.lock();
         TicketState& ts = m.tickets[id];
         if (first_batch) {
             ts.pending = (uint32_t) pages;
             ts.split = std::move(split);
+            m.stats.dedup_rows += dedup;
         }
         first_batch = false;
         // after a read failed the reader takes no more work: these pages count as done (collect reports it)
@@ -592,17 +663,16 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         if (failed) ts.pending -= std::min<uint32_t>(ts.pending, (uint32_t) jobs.size());
         else for (Job& j : jobs) m.queue.push_back(std::move(j));
         const bool any = !failed && !jobs.empty();
-        if (failed) m.cv_done.notify_all();
+        if (failed) m.signal_done();
         jobs.clear();
         lk.unlock();
         if (any) {
             m.cv_work.notify_one();
             m.file.wake();                         // in case the worker is blocked in the port
         } else if (last && pages == 0) {
-            m.cv_done.notify_all();
+            m.signal_done();
         }
     };
-    const uint64_t dedup = miss.size() - heads;
     for (size_t p = 0; p < pages; ++p) {
         if (jobs.size() == kBatch) flush(false);
         Job j;
@@ -626,10 +696,6 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         jobs.push_back(std::move(j));
     }
     flush(true);
-    {
-        std::lock_guard<std::mutex> g(m.mu);
-        m.stats.dedup_rows += dedup;
-    }
     if (pages == 0 && rearm) m.cv_work.notify_one();   // the keep-alive had lapsed: start it again
     return Ticket{id};
 }
@@ -640,10 +706,22 @@ bool PleReader::collect(Ticket t, std::string& err) {
     std::unique_lock<std::mutex> lk(m.mu);
     auto it = m.tickets.find(t.id);
     if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
-    m.cv_done.wait(lk, [&] {
+    const auto done = [&] {
         const auto current = m.tickets.find(t.id);
         return current == m.tickets.end() || current->second.pending == 0;
-    });
+    };
+    // Spin before sleeping: a decode ticket completes within a few page reads, and a thread woken from the
+    // condition variable resumes late and often on another core. The lock is only taken when the worker signals.
+    if (!done()) {
+        core::SpinWait spin;
+        while (!done() && now_us() - start < COLLECT_SPIN_US) {
+            const uint64_t gen = m.done_gen.load(std::memory_order_acquire);
+            lk.unlock();
+            while (m.done_gen.load(std::memory_order_acquire) == gen && now_us() - start < COLLECT_SPIN_US) spin();
+            lk.lock();
+        }
+        m.cv_done.wait(lk, done);
+    }
     it = m.tickets.find(t.id);
     if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
     if (!m.error.empty()) { err = m.error; return false; }

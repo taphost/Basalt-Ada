@@ -23,6 +23,21 @@ public:
     int draft_window();
     void lookup_window(int& T, bool& from_sfx, int& sfx_match);
     void fill_drafts(int T, bool from_sfx);
+    bool window_held() const { return held.on; }
+    bool is_tree_draft() const { return false; }
+    int grammar_extend_limit(int n_in, bool from_sfx, int sfx_match) const {
+        int lim = 0;
+        double joint = 1.0;
+        for (; lim < n_in; ++lim) {
+            joint *= from_sfx ? runtime_.policy->lookup_rate(sfx_match)
+                              : (runtime_.dflash2_on ? runtime_.policy->chance_rate(dprob[(size_t) lim]) : (double) dprob[(size_t) lim]);
+            if (joint < 0.60) break;
+        }
+        return lim;
+    }
+    bool can_grammar_draft() const { return runtime_.S > 1; }
+    void note_grammar_draft(bool, bool) {}
+    bool can_continue_after_redraw(bool greedy) const { return greedy || req_temperature <= 0.0f; }
     int before_window(int T, int64_t pos);
     int32_t* history_stage() { return runtime_.hist_stage.data(); }
     void upload_history(int T) {
@@ -66,8 +81,8 @@ public:
     bool row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
         return cv->row_logprobs(row0, n, picks, top, out);
     }
-    bool after_accept(int T, int& a, int e0, bool from_sfx, bool held_run, bool paired, bool& hold);
-    void note_draft_probs(bool from_sfx);
+    bool after_accept(int T, int& a, int e0, bool from_sfx, bool from_grammar, bool held_run, bool paired, bool& hold);
+    void note_draft_probs(bool from_sfx, int n_neural);
     void stamp_before_commit() { basalt::core::decode_events().stamp(9); }
     bool commit(int keep, std::string& e, int phase) { return cv->commit(keep, e, phase); }
     void on_token(int32_t tok) { if (runtime_.o.suffix_draft > 0) runtime_.sfx->append(tok); }
@@ -81,12 +96,18 @@ public:
         basalt::core::decode_events().stamp(1);
         basalt::core::decode_gaps().mark(16);
     }
-    void observe_policy(bool from_sfx, int T, int a, int sfx_match, Clock::time_point round0) {
+    void observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0) {
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
-        if (runtime_.dflash2_on && !from_sfx) {
-            runtime_.policy->observe_window(dprob_prev_, T, a, ms);
+        if (!from_grammar) {
+            if (runtime_.dflash2_on && !from_sfx) {
+                runtime_.policy->observe_window(dprob_prev_, T, a, ms);
+            } else {
+                runtime_.policy->observe(from_sfx, T, a, sfx_match, ms);
+            }
         } else {
-            runtime_.policy->observe(from_sfx, T, a, sfx_match, ms);
+            runtime_.policy->observe_cost(T, ms);
+            if (runtime_.dflash2_on && !from_sfx && n_neural > 0)
+                runtime_.policy->observe_chances(dprob_prev_, n_neural + 1, std::min(a, n_neural));
         }
     }
     void mark_loop_end() { basalt::core::decode_gaps().mark(17); }

@@ -42,6 +42,10 @@ struct Prefill::Impl {
     float* mixed = nullptr;
     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
     float* bo = nullptr;
+    // Looped-Qwen4 scratch (allocated only when loop_adapter().loaded())
+    float *loop_anchor = nullptr, *loop_m0 = nullptr, *loop_mprev = nullptr;
+    float *loop_mid = nullptr, *loop_delta = nullptr, *loop_rms = nullptr;
+    uint16_t *loop_cat16 = nullptr, *loop_mid16 = nullptr;
     // GDN
     float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *hbuf = nullptr, *y = nullptr;
     uint16_t* y_h = nullptr;

@@ -71,11 +71,15 @@ public:
     void lock_ram();
     uint32_t row_bytes() const;
     void close();
+    /// Exchanges the two readers' whole state (files, worker, staged table). No read may be in flight in either.
+    void swap(PleReader& other) noexcept;
     bool is_open() const;
     /// Whether `lock_ram` locked every page of the table in RAM. False in direct mode or when locking was incomplete.
     bool locked() const;
     /// Table bytes held in RAM by `open_ram` (0 in direct mode or when closed).
     uint64_t ram_bytes() const;
+    /// Pointer to the RAM-mapped table bytes (nullptr in direct mode or when closed).
+    const uint8_t* ram_data() const;
 
     /// Start fetching `n` rows; row i's raw bytes land at `out_raw + row_bytes * i`. `out_raw` must stay valid
     /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour).
@@ -112,5 +116,9 @@ private:
     struct Impl;
     Impl* impl_ = nullptr;
 };
+
+/// Asks the OS to start bringing `rows[0..count)` of a mapped table `[base, base + n_rows * row_bytes)` into memory in
+/// bounded batches, so scattered row reads do not fault one page at a time. Out-of-range rows are skipped.
+void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_bytes, const uint32_t* rows, size_t count);
 
 }  // namespace basalt::ngram

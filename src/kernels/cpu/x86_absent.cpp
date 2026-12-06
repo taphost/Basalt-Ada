@@ -64,6 +64,15 @@ void iq_exact_512_rows(int, const uint8_t*, size_t, int, const void* const*, int
 void iq4nl256_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("iq4nl256_down_rows");
 }
+void iq1_256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq1_256_rows");
+}
+void iq1_256_rows_base(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq1_256_rows_base");
+}
+void iq1_256_rows_vnni(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq1_256_rows_vnni");
+}
 void nvfp4_512_gu_rows(const uint8_t*, size_t, size_t, int, float, float, const SwiGlu&, const void* const*, int, float* const*,
                        int, int) {
     absent("nvfp4_512_gu_rows");

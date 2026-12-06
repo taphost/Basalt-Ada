@@ -333,10 +333,10 @@ inline int QfnRequest::accept_drafts(int T) {
     return a;
 }
 
-inline bool QfnRequest::after_accept(int T, int& a, int e0, bool from_sfx, bool held_run, bool paired, bool& hold) {
+inline bool QfnRequest::after_accept(int T, int& a, int e0, bool from_sfx, bool from_grammar, bool held_run, bool paired, bool& hold) {
         // the guess held when the window was accepted whole, its last pick is the next window's first token, and
         // the request goes on past it
-        if (!from_sfx && e0 == 0 && !held_run) full_ema = 0.9 * full_ema + (a == T - 1 ? 0.1 : 0.0);
+        if (!from_sfx && !from_grammar && e0 == 0 && !held_run) full_ema = 0.9 * full_ema + (a == T - 1 ? 0.1 : 0.0);
         if (paired) {
             ++pair_runs;
             int n_emit_h = 0;
@@ -353,7 +353,7 @@ inline bool QfnRequest::after_accept(int T, int& a, int e0, bool from_sfx, bool 
         if (runtime_.logit_hash)   // the accepted rows' logits, per position (equality of the batch rows with these)
             for (int t = 0; t <= a; ++t) basalt::log::raw("LH -1 %lld %016llx\n", (long long) (p + t), (unsigned long long) runtime_.row_hash(t));
         if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
-        if (tk_log != nullptr && tk_valid && !from_sfx && ppl == nullptr && req_temperature > 0.0) {
+        if (tk_log != nullptr && tk_valid && !from_sfx && !from_grammar && ppl == nullptr && req_temperature > 0.0) {
             std::vector<float> lg((size_t) runtime_.n_vocab);
             std::fprintf(tk_log, "W %d %d\n", T, a);
             for (int j = 0; j < T; ++j) {
@@ -393,11 +393,14 @@ inline bool QfnRequest::after_accept(int T, int& a, int e0, bool from_sfx, bool 
     return true;
 }
 
-inline void QfnRequest::note_draft_probs(bool from_sfx) {
-    wprob_n = std::min(runtime_.S_mtp, 16);
+inline void QfnRequest::note_draft_probs(bool from_sfx, int n_neural) {
+    wprob_n = std::min({runtime_.S_mtp, 16, std::max(0, n_neural)});
     for (int i = 0; i < wprob_n; ++i) dprob_prev_[i] = dprob[(size_t) i];
-    if (draft_log != nullptr)
-        for (int i = 0; i < wprob_n; ++i) wprob[i] = first_window || from_sfx ? -1.0f : dprob[(size_t) i];
+    if (draft_log != nullptr) {
+        const int log_n = std::min(runtime_.S_mtp, 16);
+        for (int i = 0; i < log_n; ++i) wprob[i] = first_window || from_sfx || i >= n_neural ? -1.0f : dprob[(size_t) i];
+        wprob_n = log_n;
+    }
 }
 
 template <class After>

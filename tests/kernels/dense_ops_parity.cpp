@@ -269,6 +269,91 @@ int main() {
         std::printf("candidate_path          picks differing from the CPU walk: %d of %d\n", differ, P);
         if (differ) ++fails;
         report("candidate_path conf", gc, wc, 1e-4);
+        // the walk over precomputed pair scores against the walk alone: ids, conf and the draw's q bit for bit, argmax
+        // and sampled, at both candidate counts, with missing candidates and a row of none
+        {
+            float* dpairs = nullptr;
+            cudaMalloc(&dpairs, basalt::kernels::candidate_path_pair_floats(P, K) * 4);
+            int32_t* dq_ids = nullptr;
+            float* dq_p = nullptr;
+            cudaMalloc(&dq_ids, (size_t) P * K * 4);
+            cudaMalloc(&dq_p, (size_t) P * K * 4);
+            int bad = 0, cases = 0;
+            for (int top : {K, 16})
+                for (int holes = 0; holes < 2; ++holes)
+                    for (float temp : {0.0f, 0.8f}) {
+                        std::vector<float> lp2 = lp;
+                        if (holes) {   // a few missing candidates, row 3 without any
+                            const int32_t none = -1;
+                            for (int p = 0; p < P; ++p)
+                                for (int k = 0; k < top; ++k)
+                                    if (p == 3 || (k * 7 + p) % 5 == 0)
+                                        std::memcpy(&lp2[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * k], &none, 4);
+                        }
+                        float* dlp2 = up(lp2);
+                        basalt::kernels::CandidateDraw dr;
+                        dr.temperature = temp;
+                        dr.seed = 1234;
+                        dr.pos0 = 99;
+                        dr.q_ids = dq_ids;
+                        dr.q_p = dq_p;
+                        std::vector<int32_t> ri[2], rq[2];
+                        std::vector<float> rc[2], rp[2];
+                        for (int f = 0; f < 2; ++f) {
+                            cudaMemset(dids, 0xff, P * 4);
+                            cudaMemset(dconf, 0xff, P * 4);
+                            cudaMemset(dq_ids, 0xff, (size_t) P * K * 4);
+                            cudaMemset(dq_p, 0xff, (size_t) P * K * 4);
+                            basalt::kernels::candidate_path(dlp2, basalt::kernels::kLogprobStride, top, dh, dp, ds, R, da, P,
+                                                            dids, dconf, dr, S, f ? dpairs : nullptr);
+                            ri[f] = down(dids, P);
+                            rc[f] = down(dconf, P);
+                            rq[f] = down(dq_ids, (size_t) P * top);
+                            rp[f] = down(dq_p, (size_t) P * top);
+                        }
+                        const bool d = ri[0] != ri[1] || std::memcmp(rc[0].data(), rc[1].data(), P * 4) != 0 ||
+                                       rq[0] != rq[1] || std::memcmp(rp[0].data(), rp[1].data(), rp[0].size() * 4) != 0;
+                        if (d) std::printf("candidate_path pairs    top %d holes %d temperature %.1f: FAIL\n", top, holes, temp);
+                        bad += d;
+                        ++cases;
+                        cudaFree(dlp2);
+                    }
+            std::printf("candidate_path pairs    cases differing from the walk alone: %d of %d\n", bad, cases);
+            if (bad) ++fails;
+            {   // more positions than a grid's height: with a pair buffer it takes the walk alone, the same picks
+                const int LP = 65536, LT = 1, LR = 32;
+                std::vector<float> lpl((size_t) LP * basalt::kernels::kLogprobStride, 0.f);
+                for (int p = 0; p < LP; ++p) {
+                    const int32_t id = (int32_t) (rng() % V);
+                    std::memcpy(&lpl[(size_t) p * basalt::kernels::kLogprobStride + 2], &id, 4);
+                    lpl[(size_t) p * basalt::kernels::kLogprobStride + 3] = 0.1f * nd(rng);
+                }
+                auto hl = randn((size_t) LP * LR, 0.3f);
+                float *dlpl = up(lpl), *dhl = up(hl), *dcl = nullptr, *dpl = nullptr;
+                int32_t* dil = nullptr;
+                cudaMalloc(&dcl, (size_t) LP * 4);
+                cudaMalloc(&dil, (size_t) LP * 4);
+                cudaMalloc(&dpl, basalt::kernels::candidate_path_pair_floats(LP, LT) * 4);
+                std::vector<int32_t> li[2];
+                for (int f = 0; f < 2; ++f) {
+                    cudaMemset(dil, 0xff, (size_t) LP * 4);
+                    basalt::kernels::candidate_path(dlpl, basalt::kernels::kLogprobStride, LT, dhl, dp, ds, LR, da, LP, dil,
+                                                    dcl, {}, S, f ? dpl : nullptr);
+                    li[f] = down(dil, LP);
+                }
+                const bool d = cudaGetLastError() != cudaSuccess || li[0] != li[1];
+                std::printf("candidate_path pairs    %d positions (past the grid height): %s\n", LP, d ? "FAIL" : "same picks");
+                if (d) ++fails;
+                cudaFree(dlpl);
+                cudaFree(dhl);
+                cudaFree(dcl);
+                cudaFree(dil);
+                cudaFree(dpl);
+            }
+            cudaFree(dq_ids);
+            cudaFree(dq_p);
+            cudaFree(dpairs);
+        }
     }
     // gqa_window_attn: the DFlash 2 drafter's shape (8 non-causal rows over a 2048-cell window, each row its own), then
     // Inkling 2's DSpark (24 query heads, every row of the block in the anchor's 1,024-position window); both caches wrap
