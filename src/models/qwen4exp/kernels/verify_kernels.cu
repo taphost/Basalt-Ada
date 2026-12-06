@@ -806,8 +806,9 @@ __global__ void mtp_draft_cond_kernel(CondHandles hs, int n, const float* __rest
     const float p = probs[*row];
     // the same products, in the same order, as draft_keep on the host
     float c = 1.0f;
-    for (int i = 0; i < j; ++i) c = c * basalt::core::draft_cum_acc(((const volatile float*) hist)[i]);
-    c = c * basalt::core::draft_cum_acc(p);
+    constexpr basalt::core::DraftCumTable kTable = basalt::core::DraftCumTable::Mtp;   // the MTP chain's bins
+    for (int i = 0; i < j; ++i) c = c * basalt::core::draft_cum_acc(kTable, ((const volatile float*) hist)[i]);
+    c = c * basalt::core::draft_cum_acc(kTable, p);
     const bool keep = c >= __int_as_float(*th_bits);
     cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[0], keep ? 1u : 0u);
     for (int k = 1; k < n; ++k) cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[k], 0u);
@@ -884,8 +885,9 @@ __global__ void mtp_step_end_kernel(const int32_t* __restrict__ ids, const int32
     if (n <= 0) return;
     // the same products, in the same order, as draft_keep on the host
     float c = 1.0f;
-    for (int i = 0; i < j; ++i) c = c * basalt::core::draft_cum_acc(((const volatile float*) hist)[i]);
-    c = c * basalt::core::draft_cum_acc(p);
+    constexpr basalt::core::DraftCumTable kTable = basalt::core::DraftCumTable::Mtp;   // the MTP chain's bins
+    for (int i = 0; i < j; ++i) c = c * basalt::core::draft_cum_acc(kTable, ((const volatile float*) hist)[i]);
+    c = c * basalt::core::draft_cum_acc(kTable, p);
     const bool keep = c >= __int_as_float(*th_bits);
     cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[0], keep ? 1u : 0u);
     for (int k = 1; k < n; ++k) cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[k], 0u);

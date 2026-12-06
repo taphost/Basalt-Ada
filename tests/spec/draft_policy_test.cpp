@@ -234,16 +234,16 @@ int main() {
         check(learned <= 3, "spill prior: measured round times still govern once observed");
     }
     {   // DraftCumAdapt: high acceptance lowers cur to kLo; low acceptance (when exp >= 1.5) raises cur toward kHi
-        basalt::core::DraftCumAdapt cold;
+        basalt::core::DraftCumAdapt cold(basalt::core::DraftCumTable::Mtp);
         cold.observe_expected(1.0, 0);   // single cold miss with exp < 1.5 stays at base
         check(cold.th() == cold.base, "draft_cum: single cold miss (exp < 1.5) stays at base");
 
-        basalt::core::DraftCumAdapt hi;
+        basalt::core::DraftCumAdapt hi(basalt::core::DraftCumTable::Mtp);
         for (int i = 0; i < 40; ++i) hi.observe_expected(2.0, 3);   // obs/exp >= 1.1
         check(hi.th() < hi.base && hi.th() <= 0.251f * basalt::core::draft_cum_scale(),
               "draft_cum: strong acceptance lowers threshold to kLo");
 
-        basalt::core::DraftCumAdapt lo;
+        basalt::core::DraftCumAdapt lo(basalt::core::DraftCumTable::Mtp);
         for (int i = 0; i < 40; ++i) lo.observe_expected(2.0, 1);   // obs/exp = 0.5 <= 0.6
         check(lo.th() > lo.base && lo.th() >= 0.549f * basalt::core::draft_cum_scale(),
               "draft_cum: weak acceptance raises threshold toward kHi");

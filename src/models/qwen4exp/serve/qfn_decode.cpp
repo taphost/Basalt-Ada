@@ -115,7 +115,7 @@ inline int QfnRequest::draft_window() {
             const int n_dr = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
             T = n_dr > 0 ? runtime_.policy->window(dprob.data(), n_dr) : 1;
         } else
-        while (T < runtime_.S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
+        while (T < runtime_.S_mtp && cum_adapt.keep(dprob.data(), T - 1)) ++T;
     return T;
 }
 
@@ -269,9 +269,10 @@ inline void QfnRequest::tier_finish() {
 inline bool QfnRequest::run_window(int T, int e0, int& TB) {
         const std::function<int(int32_t*)> guess = [&](int32_t* wb) -> int {
             n_chain = runtime_.mtp.draft_more(n_chain, drafts.data(), dprob.data());   // made beside this window's stage 0
-            if (n_chain <= T || !basalt::core::draft_keep(dprob.data(), T - 1, kPairTheta)) return 0;
+            if (n_chain <= T || !basalt::core::draft_keep(basalt::core::DraftCumTable::Mtp, dprob.data(), T - 1, kPairTheta)) return 0;
             int tb = 1;
-            while (tb < runtime_.S_mtp && T - 1 + tb < n_chain && basalt::core::draft_keep(dprob.data() + T, tb - 1, cum_adapt.th()))
+            while (tb < runtime_.S_mtp && T - 1 + tb < n_chain &&
+                   basalt::core::draft_keep(basalt::core::DraftCumTable::Mtp, dprob.data() + T, tb - 1, cum_adapt.th()))
                 ++tb;
             if (tb < 2) return 0;
             wb[0] = drafts[(size_t) T - 1];

@@ -154,7 +154,8 @@ class QfnRuntime;
 // and its drafts come from the drafter's store of the slot, by the drafter's own length rule.
 class QfnSlotSession final : public basalt::model::BatchSession {
 public:
-    QfnSlotSession(QfnRuntime& rt, int b) : rt_(rt), b_(b) {}
+    // Defined after QfnRuntime below: its draft rule starts on the runtime's drafter's bins.
+    QfnSlotSession(QfnRuntime& rt, int b);
     basalt::model::Result decode_window(const basalt::model::DecodeRequest& r) override;
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override;
     int batch_rows() const override;
@@ -195,7 +196,7 @@ private:
     bool own_ = false;
     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
-    basalt::core::DraftCumAdapt cum_;
+    basalt::core::DraftCumAdapt cum_;   // the runtime's drafter's table, set by the constructor
     double acc_ = 0.6;
     int64_t since_draft_ = 0;
     int32_t dr_[basalt::spec::DraftPolicy::kMaxT] = {};
@@ -228,6 +229,10 @@ public:
     int batch_check();
     bool slot0_solo() const override { return slot0_is_solo; }
     int64_t slot_context(int slot) const override { return slot_cap[(size_t) slot]; }
+    /// The draft-length rule's bins: those of the drafter the pack carries (the block drafter in place of the MTP).
+    basalt::core::DraftCumTable draft_table() const {
+        return dflash2_on ? basalt::core::DraftCumTable::Dflash2 : basalt::core::DraftCumTable::Mtp;
+    }
 
 private:
     friend class QfnRequest;
@@ -511,5 +516,8 @@ private:
     int capture_windows();
     int init_batch();
 };
+
+// QfnRuntime is complete here, so the slot session can read the runtime's drafter's bins.
+inline QfnSlotSession::QfnSlotSession(QfnRuntime& rt, int b) : rt_(rt), b_(b), cum_(rt.draft_table()) {}
 
 }  // namespace basalt::models::qwen4exp::serve

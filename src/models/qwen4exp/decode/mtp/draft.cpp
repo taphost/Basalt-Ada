@@ -118,7 +118,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         n = 1;
         const float host_th = host_th_ >= 0.0f ? host_th_ : cum_th;
         chain_steps_ = max_steps;
-        for (int j = 1; j < max_steps && draft_keep(pr, j - 1, host_th); ++j) {
+        for (int j = 1; j < max_steps && draft_keep(DraftCumTable::Mtp, pr, j - 1, host_th); ++j) {
             if (!cond) {   // the conditional graph runs step j on the device by the same comparison
                 if (cudaGraphLaunch(step_exec_[tier_][j], cs_) != cudaSuccess) {
                     err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
@@ -140,7 +140,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         }
         // the last draft is a window row only when it passed the cutoff; a row nobody needs would make the window's
         // PLE collect wait for its SSD read
-        if (draft_keep(pr, n - 1, host_th)) prefetch_ple(drafts[n - 1]);
+        if (draft_keep(DraftCumTable::Mtp, pr, n - 1, host_th)) prefetch_ple(drafts[n - 1]);
         decode_gaps().mark(8);
         // the skipped steps' nodes finish beside the next window; the profile stamps and the logits copy need the end
         const bool sync = !arrived || gstamp_ != nullptr || diag_ != nullptr;

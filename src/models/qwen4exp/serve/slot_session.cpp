@@ -22,7 +22,7 @@ void sort_small(int* v, int n, Less less) {
 }  // namespace
 
 void QfnSlotSession::reset() {
-    cum_ = basalt::core::DraftCumAdapt{};
+    cum_ = basalt::core::DraftCumAdapt(rt_.draft_table());
     acc_ = 0.6;
     since_draft_ = 0;
     n_dr_ = 0;
@@ -181,7 +181,7 @@ Result QfnSlotSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int QfnSlotSession::own_window(const float* chance, int n) const {
     int T = 1;
-    while (T < rt_.S_mtp && T - 1 < n && basalt::core::draft_keep(chance, T - 1, cum_.th())) ++T;
+    while (T < rt_.S_mtp && T - 1 < n && cum_.keep(chance, T - 1)) ++T;
     return T;
 }
 
