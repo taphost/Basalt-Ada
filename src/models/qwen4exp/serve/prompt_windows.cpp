@@ -35,6 +35,7 @@ bool QfnRequest::read_windows(int64_t a, int64_t b, std::string& e) {
             win[(size_t) t] = (int32_t) runtime_.cur[(size_t) (q + t)];
             nxt[(size_t) t] = (int32_t) runtime_.cur[(size_t) (q + t + 1)];
         }
+        if (!runtime_.finish_loan_return(!runtime_.ver.loan_cpu_misses(), e)) return false;
         runtime_.drive.d.layers = 0;
         runtime_.drive.d.experts = 0;
         runtime_.drive.d.failed = false;
@@ -42,6 +43,7 @@ bool QfnRequest::read_windows(int64_t a, int64_t b, std::string& e) {
             if (runtime_.drive.d.failed && runtime_.drive.d.fail) e = runtime_.drive.d.fail;
             return false;
         }
+        if (runtime_.loan_return_.state.active()) ++runtime_.loan_return_.windows;
         if (!runtime_.ver.commit(T, e) ||
             (runtime_.mtp_on && !runtime_.mtp.prefill(runtime_.ver.final_R_all(), nxt.data(), T, q, e)) ||
             (runtime_.dflash2_on && !runtime_.dflash2.commit_verify(T, q, runtime_.main_stream, e))) return false;

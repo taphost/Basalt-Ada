@@ -114,7 +114,7 @@ bool QfnRuntime::move_routed_below(int64_t first, const char* why, std::string& 
 }
 
 bool QfnRuntime::kv_drain(std::string& e) {
-    if (!ver.wait_commit(e)) return false;
+    if (!ver.wait_commit(e) || !finish_loan_return(true, e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
     for (const PfPart& p : pf_parts)
@@ -131,6 +131,7 @@ bool QfnRuntime::kv_drain(std::string& e) {
 // layer's most-routed expert that no GPU holds and RAM does
 bool QfnRuntime::cache_regrow(std::string& e) {
     if (!xcache.segmented() || xcache.mapped_bytes() >= xcache.full_bytes()) return true;
+    if (loan_return_.state.active() && !finish_loan_return(true, e)) return false;
     // On paged drivers (Windows WDDM), wait briefly after a recent KV map so NVML telemetry reflects the new pages (#1420).
     if (basalt::platform::gpu_memory_pages() && kv_mapped_at.time_since_epoch().count() != 0 &&
         std::chrono::duration<double, std::milli>(Clock::now() - kv_mapped_at).count() < 15.0) {

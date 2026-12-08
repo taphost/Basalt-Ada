@@ -10,6 +10,10 @@ bool QfnRequest::prompt_begin() {
     batch_fatal = false;
     il_parts = 0;   // the slots' windows run between this prompt's chunks
     il_ms = 0;
+    if (!runtime_.finish_loan_return(true, runtime_.err)) {
+        basalt::log::error("basalt serve", "%s", runtime_.err.c_str());
+        return false;
+    }
     runtime_.apply_pending(true);
     return runtime_.xq_drain();
 }
@@ -91,7 +95,7 @@ Flow QfnRequest::read_to(int64_t to) {
         const int64_t p0 = at + (int64_t) runtime_.S * ((to - at) / runtime_.S);
         if (!runtime_.mtp_on || n - p0 <= runtime_.S_mtp) { rto = p0; fold_p0 = p0; }
     }
-    if (win && !refill(runtime_.err)) {
+    if (win && !refill_or_async({}, runtime_.err)) {
         std::printf("ERR refilling a lent slot failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
@@ -123,6 +127,7 @@ Flow QfnRequest::read_to(int64_t to) {
         return true;
     };
     runtime_.pp_part_ckpt = part_checkpoint(to) ? to : -1;
+    if (!win) runtime_.loan_part_complete_ = false;
     bool split_ran = true;
     bool sp_ok = win ? (rto <= at || read_windows(at, rto, runtime_.err))
                : split_c > 0 ? read_split(at, to, split, split_ran, runtime_.err)
@@ -132,6 +137,7 @@ Flow QfnRequest::read_to(int64_t to) {
         runtime_.err.clear();
         sp_ok = read_part(at, to, runtime_.err);
     }
+    if (!win) runtime_.loan_part_complete_ = sp_ok;
     runtime_.pp_part_ckpt = -1;
     if (sp_ok && win && !ov_window()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
     if (!sp_ok) {
@@ -160,7 +166,19 @@ Flow QfnRequest::read_to(int64_t to) {
 }
 
 Flow QfnRequest::prompt_end() {
-    if (!refill(runtime_.err)) {
+    prompt_hist_.clear();
+    prompt_hist_tokens_ = 0;
+    if (!runtime_.drive.d.usage.empty() && (!in_slot || solo_req)) {
+        if (runtime_.sp.route_hist_take(prompt_hist_, prompt_hist_tokens_)) {
+            if (runtime_.split_hist.size() == prompt_hist_.size())
+                for (size_t i = 0; i < prompt_hist_.size(); ++i) prompt_hist_[i] += runtime_.split_hist[i];
+        } else {
+            prompt_hist_.clear();
+            prompt_hist_tokens_ = 0;
+        }
+    }
+    runtime_.split_hist.clear();
+    if (!refill_or_async(prompt_hist_, runtime_.err)) {
         std::printf("ERR refilling a lent slot failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }

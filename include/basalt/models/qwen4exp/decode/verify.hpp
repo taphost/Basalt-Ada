@@ -163,6 +163,12 @@ public:
     uint64_t arena_held() const { return arena_held_; }
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
+    // Without a peer, this path sends nonresident experts to the CPU. Residency-dependent routing is excluded.
+    // Solo uses the device MoE at every valid width; segmented windows also require batch_dm_.
+    bool loan_cpu_misses(int segmented_rows = 0) const {
+        return dm_ != nullptr && !ar_on() && route_prior_ <= 0 && route_tail_skip_ <= 0 &&
+               (segmented_rows == 0 || batch_dm_);
+    }
 
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
