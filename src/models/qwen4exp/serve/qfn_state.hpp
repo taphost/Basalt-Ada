@@ -144,7 +144,8 @@ bool checkpoint_save(ConvCheckpoint& c, const basalt::core::SessionState& ss, co
 bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
 uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g);
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
-                            const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer);
+                            const std::vector<int32_t>& host_res, const std::vector<uint8_t>& loan_experts,
+                            int64_t n_expert, const basalt::core::PeerExperts& peer);
 
 
 class QfnRequest;
@@ -210,6 +211,7 @@ class QfnRuntime final : public Runtime, private Context {
 public:
     explicit QfnRuntime(Context& context)
         : Runtime(context.o, context.model_file, context.err, context.n_vocab, context.grammar_vocab), Context(context) {}
+    ~QfnRuntime();
     int init_before_input() override;
     int init_after_input() override;
     void after_input_start() override;
@@ -267,6 +269,27 @@ private:
         std::vector<std::pair<int32_t, int32_t>> lent;
     };
     std::vector<PfPart> pf_parts{};
+    // The worker feeds copies; the serving thread alone publishes residency.
+    struct LoanReturn {
+        serve_loans::LoanReturnState state;
+        std::vector<cudaEvent_t> events;
+        std::atomic<size_t> recorded{0};
+        std::atomic<bool> done{false};
+        size_t windows = 0;
+        std::string copy_error;
+        cudaStream_t stream = nullptr;
+        cudaEvent_t tail = nullptr;   // drain fence for an incompletely submitted batch
+        bool residency_pending = false;   // reload from the host table before the next consumer
+        std::thread worker;
+
+        bool reserves(size_t expert) const { return state.reserves(expert); }
+    } loan_return_;
+    struct LoanEvents;
+    bool loan_return_ready_ = false;
+    bool loan_part_complete_ = false;   // the batched read and its side consumers drained
+    bool begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist);
+    void copy_loan_batches(const std::vector<const uint8_t*>& blobs);
+    bool finish_loan_return(bool wait, std::string& e);
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
     static constexpr int64_t kLendCapDecoding = 1216;

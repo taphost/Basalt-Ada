@@ -93,7 +93,7 @@ if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K share=F: live v
     } else if (line == "PROBE adapt" || line.rfind("PROBE adapt ", 0) == 0) {
         {
             if (ba_job) { ba_thr.join(); ba_job = false; }
-            (void) probe_adapt(line, perr);
+            if (finish_loan_return(true, perr)) (void) probe_adapt(line, perr);
         }
     } else if (line != "PROBE rates") perr = "PROBE: expected PROBE rates, PROBE set or PROBE adapt";
     else {
@@ -111,6 +111,7 @@ if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K share=F: live v
 }
 
 void QfnRuntime::sleep_command(bool down, std::string& verr) {
+    if (!finish_loan_return(true, verr)) return;
     // A peer card's tier goes too.  SLEEP then drops the RAM copy's registration with the driver (a process
     // checkpoint would map the copy into every context again on restore); WAKE registers it again while
     // both caches refill from the ranges already back.  A tier or a registration that cannot come back
@@ -234,7 +235,17 @@ int QfnRuntime::init_after_input() {
     return init_batch();
 }
 
+QfnRuntime::~QfnRuntime() {
+    if (loan_return_.worker.joinable()) loan_return_.worker.join();
+    ba_join();
+    const basalt::core::OnDevice on0(0);
+    for (cudaEvent_t event : loan_return_.events) cudaEventDestroy(event);
+    if (loan_return_.stream != nullptr) cudaStreamDestroy(loan_return_.stream);
+}
+
 void QfnRuntime::at_exit() {
+    std::string e;
+    (void) finish_loan_return(true, e);
     ba_join();   // the worker may still hold this round's copies while we tear down
     for (int st = 0; st < std::max(n_stages, 1); ++st)
         for (const std::string& r : stage_ver(st).route_report()) basalt::log::info("basalt serve", "%s", r.c_str());

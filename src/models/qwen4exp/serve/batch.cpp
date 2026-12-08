@@ -18,6 +18,10 @@ uint64_t QfnRuntime::row_hash(int t) {
 // one round of the active slots (the shared rounds): an idle slot is not touched, so it keeps the conversation it holds
 bool QfnRuntime::next_batch_window() {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
+    if (loan_return_.residency_pending) {
+        std::string lerr;
+        if (!finish_loan_return(true, lerr)) { std::printf("ERR %s\n", lerr.c_str()); return false; }
+    }
     // the elastic KV: each slot's next cells backed ahead of its windows; beside a prompt read only from free
     // VRAM, and a slot that needs more than that waits for the read to end
     kv_wait.assign(bs.size(), 0);
@@ -193,11 +197,13 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
+    if (!finish_loan_return(!ver.loan_cpu_misses(R), e)) return false;
     const Clock::time_point w0 = Clock::now();
     if (!ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e) || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
+    if (loan_return_.state.active()) ++loan_return_.windows;
     win_rows = R;
     win_segs = n;
     bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w0).count();

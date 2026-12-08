@@ -207,12 +207,15 @@ private:
     int64_t req_hits{};
     int64_t req_look{};
     int64_t req_offload{};
+    std::vector<uint32_t> prompt_hist_{};
+    int64_t prompt_hist_tokens_{};
     bool windows_ok(int64_t a, int64_t b);
     bool read_windows(int64_t a, int64_t b, std::string& e);
     bool refill_issue(PfPart& p, std::string& e, bool assign = true);
     bool refill_wait(PfPart& p, std::string& e);
     bool refill_one(PfPart& p, std::string& e);
     bool refill(std::string& e);
+    bool refill_or_async(const std::vector<uint32_t>& hist, std::string& e);
     bool lend(int64_t tokens, std::string& e, int64_t chunk = 0, int64_t head = 0);
     bool can_yield(int64_t q, int64_t b0, int ys, bool beside = false);
     bool park_read(int64_t q, int ys, std::string& ye, int64_t chunk = 0);

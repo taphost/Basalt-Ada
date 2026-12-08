@@ -294,6 +294,7 @@ int QfnRuntime::capture_windows() {
 
     kv_short = false;   // the last kv_fit refused: the cells would take the cache below its floor
     kv_keep_routed = false;
+    loan_return_ready_ = o.serve && !o.diag_batch_check;
     return 0;
 }
 

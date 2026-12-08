@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png">
-    <img src="assets/basalt-lockup-light.png" alt="Basalt" width="460">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/basalt-ada-lockup-dark.png">
+    <img src="assets/basalt-ada-lockup-light.png" alt="Basalt-Ada" width="460">
   </picture>
 </p>
 

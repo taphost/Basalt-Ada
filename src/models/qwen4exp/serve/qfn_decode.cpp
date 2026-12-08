@@ -35,15 +35,11 @@ Flow QfnRequest::decode_begin() {
 }
 
 void QfnRequest::seed_tiers() {
-    {   // a request decoded here starts its adaptation from the experts its own prompt routed to
-        std::vector<uint32_t> hist;
-        int64_t hist_tokens = 0;
-        const bool seeded = !runtime_.drive.d.usage.empty() && runtime_.sp.route_hist_take(hist, hist_tokens) && (!in_slot || solo_req);
-        // a split read counted its stages' layers there
-        if (seeded && runtime_.split_hist.size() == hist.size())
-            for (size_t i = 0; i < hist.size(); ++i) hist[i] += runtime_.split_hist[i];
-        runtime_.split_hist.clear();
-        if (seeded) seed_usage_from_prompt(runtime_.drive.d.usage, hist, hist_tokens, runtime_.host_res, runtime_.g.n_expert, runtime_.peer);
+    if (!prompt_hist_.empty()) {
+        seed_usage_from_prompt(runtime_.drive.d.usage, prompt_hist_, prompt_hist_tokens_, runtime_.host_res,
+                               runtime_.loan_return_.state.protected_experts, runtime_.g.n_expert, runtime_.peer);
+        prompt_hist_.clear();
+        prompt_hist_tokens_ = 0;
     }
 }
 
@@ -171,6 +167,7 @@ inline int QfnRequest::before_window(int T, int64_t) {
                 return 2;
             }
         }
+        if (!runtime_.finish_loan_return(!runtime_.ver.loan_cpu_misses(), runtime_.err)) return 2;
         basalt::core::decode_gaps().mark(18);
     return 0;
 }
@@ -296,6 +293,7 @@ inline bool QfnRequest::run_window(int T, int e0, int& TB) {
             : try_pair ? cv->run_pair(*ov, T, window.data(), p, guess, win_b.data(), TB, runtime_.win_pool_fn, user_c, user_o,
                                       outv.data(), runtime_.err)
                        : cv->run(T, window.data(), p, runtime_.win_pool_fn, user_c, outv.data(), runtime_.err);
+        if (ran_ok && !held.on && runtime_.loan_return_.state.active()) ++runtime_.loan_return_.windows;
     return ran_ok;
 }
 
