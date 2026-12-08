@@ -60,6 +60,15 @@ inline bool native_of(const WeightRef* w, const std::string& name, std::string& 
 constexpr int kCommitBlocks = 32;
 extern bool g_commit_async;
 void note_fallback(const char* what, int a, int b);
+// a batch window's GDN layers run the segmented split recurrence, where a one-row segment writes its state back in place
+// and its commit is the conv history alone
+inline bool batch_gdn_in_place(int64_t n_embd) {
+#if BASALT_CUDA_CC >= 90
+    return n_embd == 2048;
+#else
+    return n_embd == 2048 || n_embd == 2560 || n_embd == 5120;
+#endif
+}
 void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s);
 double card_bandwidth(int dev);
 

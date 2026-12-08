@@ -147,6 +147,20 @@ wait for it, so steady traffic cannot hold it off. A later POST replaces a queue
 `GET /v1/status` shows `vram.pending` (the queued reserve, or `null`), `vram.applied` and `vram.error` (the engine refused
 the queued one).
 
+## Trimming RAM: `POST /v1/trim`
+
+`POST /v1/trim` (body `{}`) asks the engine to give RAM back without a reload: parked conversations and the live one go to
+the disk tier (`--conversation-cache-disk-mib`), the mapped experts view and the pooled checkpoint blocks are released, the
+free heap returns to the OS, and on Windows the working set's unlocked pages are trimmed (the page-locked resident experts
+and checkpoint pool stay). Idle, it answers `200 {"status": "ok", "before_mib": N, "after_mib": M}` (free RAM). While a
+request runs it answers `409 {"status": "busy"}` and does nothing; the engine trims itself then, as below. Not loaded or
+asleep: `200` with that status.
+
+When the RAM guard judges the RAM critical during a request, the engine runs the same give-backs first and lets the request
+run on for up to 30 s while the OS pages the trimmed memory out; the request stops only if the RAM is still critical after
+that, or falls below the hard floor. While idle, a drop below the guard's floor trims at once rather than at the next
+request's admission.
+
 ## Memory floors
 
 Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:

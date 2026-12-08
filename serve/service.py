@@ -449,6 +449,35 @@ class Service:
                 self.vram_worker.start()
             return {"status": "pending", "reserve_mib": self.vram_queued["reserve_mib"], "replaced": replaced}
 
+    def trim(self, wait: float = 2.0) -> dict:
+        """POST /v1/trim: the engine moves its parked and live conversations to the disk tier and gives back the RAM
+        it can without a reload. Runs between requests only; with one running the engine trims itself when RAM runs
+        low, so this reports busy instead of queueing."""
+        if not hasattr(self.engine, "trim"):
+            raise ValueError("this engine cannot trim its memory")
+        if not self.loaded():
+            return {"status": "not loaded"}
+        if getattr(self.engine, "asleep", False) is True:
+            return {"status": "asleep"}
+        busy = {"status": "busy", "note": "a request is running; the engine trims itself if RAM runs low"}
+        if not self.fifo.acquire(timeout=wait):
+            return busy
+        ctl = getattr(self.engine, "ctl", None) if getattr(self.engine, "batch", 0) else None
+        if ctl is not None and not ctl.acquire(timeout=wait):
+            self.fifo.release()
+            return busy
+        try:
+            with self.status_lock:
+                if self.live_reqs or self.status.get("busy"):
+                    return busy
+            got = self.engine.trim()
+            print(f"[server] trim: {got.get('before_mib')} -> {got.get('after_mib')} MiB free", flush=True)
+            return {"status": "ok", **got}
+        finally:
+            if ctl is not None:
+                ctl.release()
+            self.fifo.release()
+
     def _apply_vram(self, wait: float) -> dict | None:
         """Apply the queued resize if the turn and the control lines come free within `wait` seconds and no request
         runs; None otherwise. ValueError carries the engine's refusal."""

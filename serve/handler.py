@@ -55,6 +55,7 @@ OWN_PAGE_ROUTES = {
     "/api/pricing": "pricing can be changed",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
+    "/v1/trim": "the engine's memory can be trimmed",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 # What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
@@ -644,6 +645,13 @@ def make_handler(target: Service | Router):
                         self._json(200, router.live.answer_now(rid, None if rid else self._session_id(req)))
                     except AnswerNowRefused as e:
                         self._json(e.status, e.body())
+                    return
+                if path == "/v1/trim":                       # move conversations to disk, give RAM back
+                    try:
+                        out = router.trim()
+                        self._json(409 if out.get("status") == "busy" else 200, out)
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
                 if path == "/v1/vram":                       # resize the VRAM reserve
                     r = req.get("reserve_mib")

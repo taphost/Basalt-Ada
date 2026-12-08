@@ -31,10 +31,16 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int N = 2560;              // n_embd
+// the widths: Flash-Next's, or another shape's where a translation unit defines them before including this file
+// (hc_fused_a3b.cu); the router part stays Flash-Next's (512 experts, top-10) and runs for that shape only
+#ifndef HC_FUSED_N
+#define HC_FUSED_N 2560
+#define HC_FUSED_LR 320
+#endif
+constexpr int N = HC_FUSED_N;        // n_embd
 constexpr int HC = 4;                // streams
-constexpr int D = N * HC;            // 10240
-constexpr int LR = 320;              // hc_lr
+constexpr int D = N * HC;            // 10240 at Flash-Next's width
+constexpr int LR = HC_FUSED_LR;      // hc_lr
 constexpr int NE = 512;              // experts
 constexpr int KT = 10;               // routed per token
 constexpr int MAXT = 8;
@@ -308,13 +314,10 @@ __device__ __forceinline__ void tagged_settle(unsigned long long (&w)[M], unsign
             }
     } while (bad);
 }
-// every thread's writes so far, then one release increment
+// every thread's writes so far (ordered before the increment by the barrier), then one release increment
 __device__ __forceinline__ void cta_signal(unsigned* ctr, int tid) {
     __syncthreads();
-    if (tid == 0) {
-        __threadfence();
-        atomicAdd(ctr, 1u);
-    }
+    if (tid == 0) asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(ctr) : "memory");
 }
 // fence false: the acquire load and the barrier order the CTA's later accesses (no full fence)
 __device__ __forceinline__ void cta_wait(const unsigned* ctr, unsigned target, int tid, bool fence = true) {
@@ -651,7 +654,7 @@ __device__ __forceinline__ UpSlice up_slice(int u, int nu) {
     const int c0 = u * N / nu, c1 = (u + 1) * N / nu;
     return {c0, c1 - c0};
 }
-constexpr int SU8 = 16;   // f16 per up row's scales (LR / G8 padded: a row's scales are a 16-byte aligned run)
+constexpr int SU8 = (LR / G8 + 7) & ~7;   // f16 per up row's scales (LR / G8 padded, as hc8_make pads: a 16-byte aligned run)
 constexpr int UPG = 4;
 constexpr int UPGB8 = UPG * LR + 16;   // 8-bit rows in groups of UPG, 16 bytes after each group
 constexpr int LOS = LR + 8;   // the eight tokens' rows of one k-step on distinct banks per half-warp
@@ -708,14 +711,16 @@ __device__ void hc_up_cp(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, 
             *reinterpret_cast<int4*>(dst) = make_int4(0, 0, 0, 0);
         }
     }
-    for (int idx = tid; idx < HC * UPCM_SL * 2; idx += THREADS) {
-        const int slot = idx >> 1;
-        const int half16 = idx & 1;
+    constexpr int S16 = SU8 * 2 / 16;   // 16-byte chunks per up row's scales (2 for LR=320, 1 for LR=256)
+    static_assert(SU8 * 2 % 16 == 0, "SU8 scale row must be 16-byte aligned");
+    for (int idx = tid; idx < HC * UPCM_SL * S16; idx += THREADS) {
+        const int slot = idx / S16;
+        const int chunk16 = idx - slot * S16;
         const int c = slot / UPCM_SL;
         const int dd = slot - c * UPCM_SL;
-        char* dst = reinterpret_cast<char*>(sc + slot * SU8) + half16 * 16;
+        char* dst = reinterpret_cast<char*>(sc + slot * SU8) + chunk16 * 16;
         if (dd < sl.nc) {
-            const char* src = reinterpret_cast<const char*>(a.s_up + ((size_t) c * N + (sl.c0 + dd)) * SU8) + half16 * 16;
+            const char* src = reinterpret_cast<const char*>(a.s_up + ((size_t) c * N + (sl.c0 + dd)) * SU8) + chunk16 * 16;
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
                          ::"r"(smem_u32(dst)), "l"(src) : "memory");
         } else {
@@ -771,13 +776,21 @@ __device__ __forceinline__ void split_f16(float a, float b, uint32_t& hi, uint32
 // rs and inject), the slice from up_smem's chunk layout with warp w on slots 16 w .. 16 w + 15.
 template <int T, bool DBG>
 __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, unsigned long long* dbg, int b,
-                                const float* cnp, const float* cns, bool out, uint64_t* lbar, unsigned lph) {
+                                const float* cnp, const float* cns, bool out, uint64_t* lbar, unsigned lph,
+                                uint64_t* wbar, unsigned wph) {
     static_assert(T <= 8, "one mma column per token");
     const int lane = tid & 31, warp = tid >> 5, nc = sl.nc, c0 = sl.c0, g = lane >> 2, t4 = lane & 3;
     const UpSmem u = up_smem(smem, nc, T);
     __shared__ float s_rsv8[MAXT * HC];
+    if (a.apply) hc_up_rout<T>(a, sl, tid, smem);   // R' is formed: out while the down items' sums and weights arrive
     cn_lo<T, DBG>(a, cnp, cns, tid, u.lo, LOS, s_rsv8, out, dbg, b, lbar, lph);
-    if (a.apply) hc_up_rout<T>(a, sl, tid, smem);
+#if __CUDA_ARCH__ >= 900
+    mbar_wait(wbar, wph);   // the slice's 8-bit rows
+#else
+    (void) wbar; (void) wph;
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+    stamp<DBG>(dbg, b, 10, tid);
     __syncthreads();
     float rsr[2][HC];
 #pragma unroll
@@ -1161,18 +1174,16 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                 }
 #endif
             }
+            __syncthreads();   // the down items are done
+            stamp<DBG>(dbg, b, 2, tid);
 #if __CUDA_ARCH__ >= 900
-            mbar_wait(&bars[0], up_ph);
-            stamp<DBG>(dbg, b, 10, tid);
+            hc_up_main_mma8<T, DBG>(a, sl, tid, smem, dbg, b, lst ? lsm : L.cnp, lst ? lsm + T * CN_HS * CN_ROWS : L.cns,
+                                    item == it.up, lst ? &lbar : nullptr, lo_ph, &bars[0], up_ph);
             up_ph ^= 1u;
 #else
-            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-            stamp<DBG>(dbg, b, 10, tid);
-#endif
-            __syncthreads();
-            stamp<DBG>(dbg, b, 2, tid);
             hc_up_main_mma8<T, DBG>(a, sl, tid, smem, dbg, b, lst ? lsm : L.cnp, lst ? lsm + T * CN_HS * CN_ROWS : L.cns,
-                                    item == it.up, lst ? &lbar : nullptr, lo_ph);
+                                    item == it.up, lst ? &lbar : nullptr, lo_ph, nullptr, 0u);
+#endif
             if (lst) lo_ph ^= 1u;
             if (a.xq != nullptr && a.w_router == nullptr && !up_q8_inline(a, sl.c0, sl.nc))
                 hc_up_q8<T>(a, sl.c0, sl.nc, tid, g_hc_q8cnt[L.slot]);
@@ -1302,9 +1313,11 @@ int g_slot = 0;
 }  // namespace
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
+#ifndef HC_FUSED_READ
 bool hc_fused_q8_rows_ok() { return true; }
 
 unsigned hc_fused_pub_arrivals() { return NRT; }
+#endif
 
 namespace {
 
@@ -1359,6 +1372,7 @@ const DevInfo& dev_info() {
     return d;
 }
 
+#ifndef HC_FUSED_READ
 // 8-bit copies: q = round(w / s) in [-127, 127], s = f16(absmax / 127) per G8 consecutive values of a row; a row's
 // `gpr` scales start every `srow` f16 (a multiple of 8: 16-byte aligned runs).  `err` (optional): the sums of w^2
 // and of the error^2.
@@ -1464,7 +1478,9 @@ __global__ void hc8_dequant_bf16_kernel(const int8_t* q, const uint16_t* s, int 
     *reinterpret_cast<uint4*>(out + i) = *reinterpret_cast<const uint4*>(o);
 }
 
+#endif
 }  // namespace
+#ifndef HC_FUSED_READ
 
 bool hc8_enabled() { return true; }
 
@@ -1555,15 +1571,27 @@ size_t hc8_bytes() {
     std::lock_guard<std::mutex> lk(g_hc8_mu);
     return g_hc8_bytes;
 }
+#endif
 
-bool hc_fused_supported() {
-    const auto& g = basalt::core::active_geometry();
-    return dev_info().ok && g.n_embd == N && g.hc == HC && g.hc_lr == LR;
+#ifdef HC_FUSED_VARIANT
+bool hc_fused_supported_a3b() { return dev_info().ok; }
+void hc_fused_set_debug_a3b(unsigned long long* dbg) { g_dbg = dbg; }
+#else
+bool hc_fused_supported_a3b();
+void hc_fused_set_debug_a3b(unsigned long long* dbg);
+// both widths' builds set up together: the first read may run inside a graph capture
+bool hc_fused_supported() { return dev_info().ok && hc_fused_supported_a3b(); }
+void hc_fused_init() { (void) hc_fused_supported(); }
+
+void hc_fused_set_debug(unsigned long long* dbg) {
+    g_dbg = dbg;
+    hc_fused_set_debug_a3b(dbg);
 }
-void hc_fused_init() { (void) dev_info(); }
+#endif
 
-void hc_fused_set_debug(unsigned long long* dbg) { g_dbg = dbg; }
-
+#ifdef HC_FUSED_VARIANT   // another width's build keeps its copies of these to itself
+namespace {
+#endif
 // cuTensorMapEncodeTiled from the driver; the maps of a read's 8-bit matrices, kept per q_down.
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
@@ -1625,9 +1653,30 @@ bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
     std::copy(it->second.tm, it->second.tm + 6, tm);
     return it->second.ok;
 }
+#ifdef HC_FUSED_VARIANT
+}  // namespace
+#endif
 
 
-void hc_fused_read(const HcFusedArgs& a, void* stream) {
+#ifndef HC_FUSED_READ
+#define HC_FUSED_READ hc_fused_read
+void hc_fused_read_a3b(const HcFusedArgs& a, void* stream);
+#define HC_FUSED_DISPATCH 1
+#endif
+void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
+#ifdef HC_FUSED_DISPATCH
+    if (a.n_embd == 2048) return hc_fused_read_a3b(a, stream);   // the 2048-wide shape's own build of this read
+#endif
+#ifdef HC_FUSED_VARIANT
+    if (a.w_router != nullptr) {
+        basalt::log::error("basalt", "hc_fused_read: the router part is built at Flash-Next's width only");
+        std::exit(1);
+    }
+#endif
+    if (a.n_embd != N) {
+        basalt::log::error("basalt", "hc_fused_read: built for width %d, called at %d", N, a.n_embd);
+        std::exit(1);
+    }
     const DevInfo& d = dev_info();
     if (!d.ok || a.T < 1 || a.T > MAXT || !a.R || !a.R_out || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs ||
         !a.mixed || !a.xn || (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev)) ||
@@ -1691,6 +1740,7 @@ void hc_fused_read(const HcFusedArgs& a, void* stream) {
     }
 }
 
+#ifdef HC_FUSED_DISPATCH
 namespace {
 __global__ void hold_sms_kernel(volatile int* go, int* started) {
     extern __shared__ char hold_smem[];
@@ -1707,6 +1757,7 @@ void hc_test_hold_sms(int k, int* go, int* started, void* stream) {
     cudaFuncSetAttribute(hold_sms_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     hold_sms_kernel<<<k, 32, bytes, (cudaStream_t) stream>>>(go, started);
 }
+#endif
 
 #endif
 }  // namespace basalt::kernels

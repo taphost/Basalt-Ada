@@ -17,6 +17,7 @@
 #include <vector>
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
+#include <psapi.h>    // K32EmptyWorkingSet
 #include <dxgi1_4.h>
 #include <malloc.h>   // _aligned_malloc, _aligned_free, _heapmin
 #else
@@ -529,6 +530,14 @@ void release_free_heap() {
     (void) _heapmin();
 #elif defined(__GLIBC__)
     (void) malloc_trim(0);
+#endif
+}
+
+void trim_working_set() {
+#if defined(_WIN32)
+    // Locked and page-locked pages (the resident experts, the checkpoint pool) stay; the rest goes to the standby or
+    // modified lists, where the OS can hand it to others or write it to the page file. Hot pages fault back cheaply.
+    (void) K32EmptyWorkingSet(GetCurrentProcess());
 #endif
 }
 

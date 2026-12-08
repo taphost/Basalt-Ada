@@ -55,6 +55,8 @@ struct DecRecArgs {
     unsigned long long* stamps = nullptr;   // bench: 10 per-phase timestamps per block
     bool early_trigger = true;   // let the next kernel launch once the constants are loaded
     GdnGate gate_act = GdnGate::Sigmoid;
+    // dec_gdn_rec_seg_split: a one-row segment writes its state back in place (the commit skips state replay)
+    bool single_in_place = false;
 };
 /// The block widths dec_gdn_rec is built for.
 bool dec_gdn_rec_supported(int n_embd);
@@ -88,11 +90,13 @@ struct SegDst {
 /// dst[k] + {off_c, off_c, off_hv, off_hv} instead of a.h / a.gate / a.beta at its window rows.
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
                      const SegDst* dst = nullptr, size_t off_c = 0, size_t off_hv = 0);
-/// dec_gdn_rec_seg in two launches, the same bits: dec_gdn_rec_split's kernel per segment (no clusters, so two segments
-/// run in one wave) on the gates dec_gdn_gates wrote for the window's n_tok rows (`gates`), then dec_gdn_rec_norm over
-/// those rows.  a.o: the raw output, laid out as y (it may be a.y: each value is read and then written by one thread).
+/// dec_gdn_rec_seg in three launches, the same bits, on the gates dec_gdn_gates wrote for the window's n_tok rows
+/// (`gates`): every segment's conv, q/k L2 norm and h (once per channel), its recurrence (dec_gdn_rec_split's sums, no
+/// clusters, so several segments run in one wave), then dec_gdn_rec_norm over those rows (when run_norm is true).
+/// a.o: the raw output, laid out as y (it may be a.y: each value is read and then written by one thread).
 void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
-                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates);
+                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates,
+                           bool run_norm = true);
 /// The gates of rows [0, n_tok) and every value head (a.nk = 0): alpha [n_tok][h_v] at `gates`, then beta, the values
 /// the recurrence kernels compute.  Reads a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a only.
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream);
@@ -118,6 +122,7 @@ struct GdnCommitLayers {
     size_t state_stride = 0, h_stride = 0, gb_stride = 0;
     int C = 0, h_k = 0, h_v = 0, n_layers = 0;
     const int32_t* n_keep = nullptr;
+    bool conv_only = false;   // the window wrote the state in place: update conv history alone
 };
 /// From `blocks` persistent blocks (grid-stride); each loads its next item while the current one runs.
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks = 32, int max_n = 8);

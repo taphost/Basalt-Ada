@@ -78,7 +78,10 @@ int resident_load(Context& context) {
                                                                             complement, *context.file_cache);
             resident_headroom += cache_keep;
             uint64_t room = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
-            if (o.resident_pin && src.direct_decode_active()) {
+            // Only clamp to the CUDA pin budget when physical RAM already falls short of the complement (i.e. some
+            // experts must stay on SSD anyway). When physical RAM fits the full complement, FileExpertSource pins what
+            // fits in the CUDA pin budget and locks the remainder via VirtualLock so zero experts spill to SSD.
+            if (o.resident_pin && src.direct_decode_active() && room < complement) {
                 uint64_t pin_lim = 0;
                 std::string pin_why;
                 constexpr uint64_t kPinRuntimeReserve = 1024ull << 20;

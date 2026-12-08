@@ -432,6 +432,12 @@ public:
     }
     /// After the last flag: what the model's flags imply; an exit code when they conflict.
     virtual std::optional<int> finish_flags(program::CommonOptions& o) const { (void) o; return std::nullopt; }
+    /// Whether every cuBLAS handle the model makes runs on a workspace of its own: cublasSetWorkspace after the handle's
+    /// last cublasSetStream, which resets a handle to the default pool. The start then shrinks the default pool each
+    /// handle allocates at creation, which such a model never uses.
+    virtual bool blas_own_workspaces() const { return false; }
+    /// Requested CUDA stack bytes per thread; zero leaves the driver default alone.
+    virtual size_t kernel_stack_limit_bytes(bool single_gpu) const { (void) single_gpu; return 0; }
 };
 
 /// Registry of adapters by architecture name. Registration is explicit (`models::register_builtin_models()`

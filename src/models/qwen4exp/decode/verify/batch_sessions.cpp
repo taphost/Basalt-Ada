@@ -49,6 +49,12 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         err = "verify: the batch segment staging failed";
         return false;
     }
+    segf_cap_ = (int) std::min<int64_t>(max_t_, S);
+    if (!mapped((size_t) segf_cap_ * sizeof(basalt::kernels::SegRow), (void**) &h_segf_, (void**) &m_segf_)) {
+        err = "verify: the batch segment head staging failed";
+        return false;
+    }
+    for (int i = 0; i < segf_cap_; ++i) { h_segf_[i] = basalt::kernels::SegRow{}; h_segf_[i].j = 1; }
     using namespace basalt::kernels;
     if (!mapped((size_t) (basalt::kernels::kQsaSegMaxRows + 8) * sizeof(QsaSeg), (void**) &h_qseg_, (void**) &m_qseg_)) {
         err = "verify: the batch QSA table staging failed";
@@ -68,24 +74,20 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         for (SessionState* x : slots) {
             const QsaState& st = x->qsa_states[qi];
             if (st.kv_mode > 1 || st.kv_rot || st.kv_hybrid || st.kv_q4) {
-                err = "verify: batch windows need INT8 K/V without rotation, resident or streamed (--kv int8)";
+                err = "verify: batch windows need unrotated FP16 or INT8 K/V, resident or streamed (--kv fp16 or --kv int8)";
                 return false;
             }
-            // FP16 is supported by the batch chain only resident: the streamed resolve copies INT8 pools.
-            if (!st.kv_int8 && st.kv_mode != 0) {
-                err = "verify: a batch window's FP16 K/V must be resident (drop --kv-resident)";
-                return false;
-            }
-            if (st.kv_int8 && st.kv_mode == 1 && st.n_slots < basalt::kernels::kKvStreamMinSlots) {
+            if (st.kv_mode == 1 && st.n_slots < basalt::kernels::kKvStreamMinSlots) {
                 err = "verify: a streamed slot holds too few pages for the resolve; raise --kv-resident";
                 return false;
             }
-            batch_stream_ = batch_stream_ || (st.kv_int8 && st.kv_mode == 1);
+            batch_stream_ = batch_stream_ || (st.kv_mode == 1);
         }
     }
     const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
     const uint64_t b = (a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4 + 255) & ~255ull;
-    const uint64_t b2 = (b + (uint64_t) max_t_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
+    const uint64_t b1 = (b + (uint64_t) max_t_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
+    const uint64_t b2 = (b1 + (uint64_t) segf_cap_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
     const uint64_t b3 = (b2 + (uint64_t) (basalt::kernels::kQsaSegMaxRows + 8) * sizeof(QsaSeg) + 255) & ~255ull;
     const uint64_t HSb = (uint64_t) NG_HIST * (uint64_t) ple_hc_dim() * sizeof(float);
     const uint64_t b4 = (b3 + (uint64_t) S * sizeof(float*) + 255) & ~255ull;
@@ -98,6 +100,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     commitb_ = (int32_t*) d;
     tail_snap_b_ = (float*) ((uint8_t*) d + a);
     segb_ = (basalt::kernels::SegRow*) ((uint8_t*) d + b);
+    segf_ = (basalt::kernels::SegRow*) ((uint8_t*) d + b1);
     d_qrows_ = (QsaSeg*) ((uint8_t*) d + b2);
     d_qsegs_ = d_qrows_ + basalt::kernels::kQsaSegMaxRows;
     d_ple_slots_ = (float**) ((uint8_t*) d + b3);
@@ -147,16 +150,28 @@ bool Verifier::bind_session(SessionState* s, std::string& err) {
     std::copy(std::begin(exec_), std::end(exec_), std::begin(cur.exec));
     std::copy(std::begin(exec_nr_), std::end(exec_nr_), std::begin(cur.exec_nr));
     cur.commit = commit_exec_;
+    std::copy(std::begin(stale_), std::end(stale_), std::begin(cur.stale));
+    std::copy(std::begin(stale_nr_), std::end(stale_nr_), std::begin(cur.stale_nr));
+    cur.stale_commit = stale_commit_;
     solo_sets_[ss_] = cur;
     SoloGraphs nx;
-    const auto it = solo_sets_.find(s);
+    bool other = false;   // the set is another session's: each graph is pointed at `s` before it runs
+    auto it = solo_sets_.find(s);
+    if (it == solo_sets_.end() && s != home_ss_)
+        for (it = solo_sets_.begin(); it != solo_sets_.end() && it->first == home_ss_;) ++it;
     if (it != solo_sets_.end()) {
+        other = it->first != s;
         nx = it->second;
         solo_sets_.erase(it);
     }
     std::copy(std::begin(nx.exec), std::end(nx.exec), std::begin(exec_));
     std::copy(std::begin(nx.exec_nr), std::end(nx.exec_nr), std::begin(exec_nr_));
     commit_exec_ = nx.commit;
+    for (int t = 0; t < 9; ++t) {
+        stale_[t] = (other || nx.stale[t]) && exec_[t] != nullptr;
+        stale_nr_[t] = (other || nx.stale_nr[t]) && exec_nr_[t] != nullptr;
+    }
+    stale_commit_ = (other || nx.stale_commit) && commit_exec_ != nullptr;
     ss_ = s;
     return true;
 }

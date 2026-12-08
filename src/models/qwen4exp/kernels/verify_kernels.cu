@@ -493,6 +493,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommi
     a.gate = s.gate + (size_t) r.row0 * s.h_v; a.beta = s.beta + (size_t) r.row0 * s.h_v;
     a.state_stride = s.state_stride; a.h_stride = s.h_stride; a.gb_stride = s.gb_stride;
     a.C = s.C; a.h_k = s.h_k; a.h_v = s.h_v; a.n_layers = s.n_layers;
+    a.conv_only = s.single_in_place != 0 && r.n == 1;
     commit_layers_body<kVerifyMaxT>(a, n, conv_blocks);
 }
 
@@ -1170,13 +1171,85 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (long long) gridDim.x * blockDim.x)
         dst[i] = zero ? make_float4(0.f, 0.f, 0.f, 0.f) : const_cast<const float4*>(src)[i];
 }
+// Single-warp fast path for n <= 32 (e.g., T=1..4 with k=8 on 100%-resident packs): zero __syncthreads(), zero shared
+// memory, bitwise identical plan to resident_plan_kernel.
+__global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* __restrict__ ids, int n, int k,
+                                                                const int32_t* __restrict__ res, int n_expert,
+                                                                const uint8_t* cache_base,
+                                                                const unsigned long long* slot_off, long long blob,
+                                                                int32_t* __restrict__ pl, long long capx,
+                                                                uint32_t* skip, uint32_t ring,
+                                                                volatile uint32_t* plan_err) {
+    const int lane = (int) threadIdx.x;
+    const int32_t eid = lane < n ? ids[lane] : -1;
+    const int32_t slot = (lane < n && eid >= 0 && eid < n_expert) ? res[eid] : -1;
+    if (__ballot_sync(0xffffffffu, lane < n && slot < 0) != 0u) {
+        if (lane == 0 && skip != nullptr) *skip = 0;
+        if (lane == 0 && skip == nullptr) {
+            pl[0] = 0; pl[1] = 0; pl[2] = 0;
+            if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+        }
+        return;
+    }
+    unsigned same = __ballot_sync(0xffffffffu, lane < n);
+#pragma unroll
+    for (int bit = 0; bit < 10; ++bit) {
+        const unsigned set = __ballot_sync(0xffffffffu, (eid >> bit) & 1);
+        same &= ((eid >> bit) & 1) ? set : ~set;
+    }
+    const int first = lane < n ? __ffs(same) - 1 : 32;
+    const bool is_first = lane < n && first == lane;
+    const unsigned firsts = __ballot_sync(0xffffffffu, is_first);
+    int ent = 0;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const int fi = __shfl_sync(0xffffffffu, first, i);
+        ent += (i < n && fi < first) ? 1 : 0;
+    }
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+    if (is_first) {
+        const int grp = __popc(firsts & ((1u << lane) - 1u));
+        ptr[grp] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[grp] = ent;
+    }
+    if (lane < n) {
+        const int at = ent + __popc(same & ((1u << lane) - 1u));
+        dst[at] = lane;
+        tok[at] = lane / k;
+    }
+    if (lane == 0) {
+        const int groups = __popc(firsts);
+        start[groups] = n;
+        start2[0] = n;
+        counts[0] = groups;
+        counts[1] = n;
+        counts[2] = 0;
+        if (skip != nullptr) {
+            __threadfence();
+            *skip = ring;
+        }
+    }
+}
 }  // namespace
 
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err) {
-    resident_plan_kernel<<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                              blob, plan, capx, skip, ring, plan_err);
+    if (n_entries <= 32 && n_expert <= 1024) {
+        resident_plan_warp_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert,
+                                                                       cache_base, slot_off, blob, plan, capx, skip,
+                                                                       ring, plan_err);
+    } else {
+        resident_plan_kernel<<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert,
+                                                                                cache_base, slot_off, blob, plan, capx,
+                                                                                skip, ring, plan_err);
+    }
     check("resident_plan");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {

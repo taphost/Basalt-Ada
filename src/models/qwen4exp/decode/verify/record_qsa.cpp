@@ -45,10 +45,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the window's rows each
     // - row-wise identical arithmetic
     const bool qb = n > 1 && !st.kv_q4;
-    // the K norm + RoPE, the INT8 (or a resident FP16 batch window's) appends, the tail snapshot and the
+    // the K norm + RoPE, the INT8 or FP16 (resident or streamed) appends, the tail snapshot and the
     // indexer appends of the group's rows in one launch, the same bits
-    const bool fp16_batch = v_.batch_rec_ && !st.kv_int8 && st.kv_mode == 0;
-    const bool fused_pre = (st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4 &&
+    const bool fp16_ok = !st.kv_int8 && st.kv_mode <= 1;
+    const bool fused_pre = (st.kv_int8 || fp16_ok) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4 &&
                            qsa_dec_fused_supported(s);
     // --kv q4_0 in the same prelude: the rotation and the Q4_0 pack live in that launch, so the layer stops paying
     // the per-token norm/rope, two FWHT launches, T appends and T indexer appends. Mode 0 only; a streamed q4_0
@@ -73,7 +73,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const QsaSegTable seg_tab{v_.batch_rec_ ? v_.d_qslots_[(size_t) qi] : nullptr, v_.d_qrows_, v_.d_qsegs_, (int) n, (int) n};
     auto kv_post = [&](const QsaDecKvPost& a, cudaStream_t q) {
         if (v_.batch_rec_) qsa_dec_kv_post_seg(a, seg_tab, (int) n, s, rope_scaling(), st.kv_int8, q);
-        else qsa_dec_kv_post(a, n, s, rope_scaling(), q);
+        else qsa_dec_kv_post(a, n, s, rope_scaling(), q, st.kv_int8 || st.kv_q4);
     };
     auto q_post_args = [&] {
         QsaDecQPost qp;
@@ -260,8 +260,9 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
         stamp(cur_step, 11);
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
-        if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
+        if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs, st.kv_int8);
         stamp(cur_step, 12);
+        gated_merge = true;
         attn_q8 = true;
         qsa_dec_attn_seg(v_.qcur_, seg_tab, st.kv_int8, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs,
                          v_.qfull_, v_.attn32_, v_.xq_);
@@ -284,8 +285,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // staged chunks and the gate in the merge, the same bits. A `--kv q4_0` cache has rotated keys, so its merge
     // cannot gate: the merge reads the attention output in the rotated domain, and the gate is a function of the
     // un-rotated one. It takes the same chunks and the caller gates after the rotation.
-    gated_merge = !st.kv_rot && !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
-    chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
+    gated_merge = !st.kv_rot && !st.kv_hybrid && qsa_dec_attn_fused_route(pools, s);
+    chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_fused_route(pools, s));
     attn_q8 = gated_merge;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
     if (chunk_attn)

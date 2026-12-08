@@ -114,6 +114,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     };
     auto hc_args = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         HcFusedArgs h;
+        h.n_embd = (int) N;
         h.T = n; h.R = Rt(0); h.R_out = Rt(0); h.apply = apply;
         h.bo_prev = v_.bo_; h.inj_prev = inj_prev;
         h.w_norm = (const float*) wn[half]->data; h.w_down = (const uint16_t*) wd[half]->data;
@@ -170,7 +171,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
             if (read_q8) h.xq = v_.xq_;
             // the GDN qkv+z pair kernel follows (dense_tc_pair_mask & 16): its blocks start on the SMs the read leaves
             h.next_early = mid_ok || (read_q8 && (kernels::dense_tc_pair_mask() & 16) &&
-                           !is_qsa_layer(g, l) && N == 2560 && n <= kVerifyMaxT &&
+                           !is_qsa_layer(g, l) && dec_gdn_rec_supported((int) N) && n <= kVerifyMaxT &&
                            dec_gdnf_mode() != 0);
             // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read
             if (read_q8 && is_qsa_layer(g, l) && N == 2560 && n <= kVerifyMaxT) {

@@ -4,7 +4,9 @@
 // mixed row counts at different positions, segment order shuffled against slot order; INT8 and FP16 pools; then a
 // microbench line per kernel (one segment call vs one call per segment).
 //   qsa_seg_parity [iters]
+#include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
+#include "basalt/models/qwen4exp/kernels/native_rope.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
@@ -16,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -50,10 +53,26 @@ template <typename T> size_t bad(const T* a, const T* b, size_t n) {
     for (size_t i = 0; i < n; ++i) c += std::memcmp(&x[i], &y[i], sizeof(T)) != 0;
     return c;
 }
+/// bad() over FP16 pool bits, plus the largest real-value divergence. The FP16 K/V append is one layout written by
+/// two different pieces of arithmetic (fused inside kv_post_dev for a batch window, staged rms_norm + rope + store
+/// for a single sequence), so a future failure is worth reading as a magnitude and not only as "not equal".
+size_t fp16_drift(const uint16_t* a, const uint16_t* b, size_t n, size_t& diffs, float& worst) {
+    const auto x = down(a, n), y = down(b, n);
+    size_t c = 0;
+    for (size_t i = 0; i < n; ++i)
+        if (x[i] != y[i]) {
+            ++c;
+            const float d = std::fabs(__half2float(__ushort_as_half(x[i])) - __half2float(__ushort_as_half(y[i])));
+            if (d > worst) worst = d;
+        }
+    diffs += c;
+    return c;
+}
 uint16_t f16(float x) { __half h = __float2half(x); uint16_t b; std::memcpy(&b, &h, 2); return b; }
 
 constexpr int NSLOT = 8, NL = 2, MAXROWS = k::kQsaSegMaxRows, MAX_CELLS = 6144;
-const k::QsaShapes S_ = k::qsa_real_shapes();
+// Qwen4-35B-A3B uses 16 Q heads / 2 KV heads (G=8); qsa_real_shapes() defaults to Flash-Next's 24 heads (G=12).
+const k::QsaShapes S_ = [] { auto x = k::qsa_real_shapes(); x.n_head = 16; return x; }();
 const int NKV = (int) S_.n_head_kv, HD = (int) S_.head_dim, NH = (int) S_.n_head, IQ = (int) S_.idx_n_head,
           ID = (int) S_.idx_dim, P = (int) S_.page_size, TS = (int) (S_.idx_block - 1) * ID;
 const int PAGES = MAX_CELLS / P, MAXB = MAX_CELLS / 4 + 2;
@@ -62,7 +81,7 @@ const size_t ROWS = (size_t) PAGES * NKV * P;
 // one slot's state of one layer
 struct Slot {
     int8_t *kq, *vq, *hkq, *hvq;
-    uint16_t *ks, *vs, *hks, *hvs, *kp, *vp;
+    uint16_t *ks, *vs, *hks, *hvs, *kp, *vp, *hkp, *hvp;
     int32_t* table;
     float *tail, *dead, *pooled, *snap;
     int32_t* bpos;
@@ -76,18 +95,23 @@ Slot make_slot(std::mt19937& rng) {
     x.ks = dalloc<uint16_t>(ROWS * HD / 64); x.vs = dalloc<uint16_t>(ROWS * HD / 64);
     x.hks = dalloc<uint16_t>(ROWS * HD / 64); x.hvs = dalloc<uint16_t>(ROWS * HD / 64);
     x.kp = dalloc<uint16_t>(ROWS * HD); x.vp = dalloc<uint16_t>(ROWS * HD);
+    x.hkp = dalloc<uint16_t>(ROWS * HD); x.hvp = dalloc<uint16_t>(ROWS * HD);
     x.table = dalloc<int32_t>(PAGES);
     x.tail = dalloc<float>(TS); x.dead = dalloc<float>(ID); x.pooled = dalloc<float>((size_t) MAXB * ID);
     x.snap = dalloc<float>(TS); x.bpos = dalloc<int32_t>(1);
     std::vector<int8_t> c(ROWS * HD);
-    std::vector<uint16_t> sc(ROWS * HD / 64), hp(ROWS * HD);
+    std::vector<uint16_t> sc(ROWS * HD / 64), hp(ROWS * HD), hhost(ROWS * HD);
     for (int which = 0; which < 2; ++which) {
         for (auto& v : c) v = (int8_t) ((int) (rng() % 255) - 127);
         for (auto& v : sc) v = f16(ud(rng));
         for (auto& v : hp) v = f16(nd(rng) * 0.7f);
+        // the FP16 host mirror starts from different noise than the device pool: a mirror that is never written
+        // must not pass a bitwise comparison by accident.
+        for (auto& v : hhost) v = f16(nd(rng) * 1.3f + 0.25f);
         up(which ? x.vq : x.kq, c);
         up(which ? x.vs : x.ks, sc);
         up(which ? x.vp : x.kp, hp);
+        up(which ? x.hvp : x.hkp, hhost);
     }
     std::vector<int32_t> tb(PAGES);
     std::iota(tb.begin(), tb.end(), 0);
@@ -114,10 +138,12 @@ Slot clone(const Slot& a) {
     cp(b.hvs, a.hvs, ROWS * HD / 64); cp(b.kp, a.kp, ROWS * HD); cp(b.vp, a.vp, ROWS * HD);
     cp(b.table, a.table, PAGES); cp(b.tail, a.tail, TS); cp(b.dead, a.dead, ID); cp(b.pooled, a.pooled, (size_t) MAXB * ID);
     cp(b.snap, a.snap, TS); cp(b.bpos, a.bpos, 1);
+    cp(b.hkp, a.hkp, ROWS * HD); cp(b.hvp, a.hvp, ROWS * HD);
     return b;
 }
 k::KvHostPools host_of(const Slot& x) {
     k::KvHostPools h;
+    h.k_pool = x.hkp; h.v_pool = x.hvp;      // FP16 mirror: kv_stream.cu:59-64 resolves misses from these
     h.k_q = x.hkq; h.v_q = x.hvq; h.k_scale = x.hks; h.v_scale = x.hvs;
     return h;
 }
@@ -246,11 +272,30 @@ int main(int argc, char** argv) {
     // the solo chain for segment j of layer l (the kernels the verify window runs on one sequence's rows)
     auto solo_kv = [&](const Window& w, int j, int l, bool int8) {
         Slot& x = A[l][w.slot[j]];
-        if (!int8) return;
-        k::QsaDecKvPost a = kv_args(O[0], true, w.first[j]);
-        a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; a.page_table = x.table; a.host = host_of(x);
-        a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.block_pos = x.bpos; a.tail_snap = x.snap;
-        k::qsa_dec_kv_post(a, w.len[j], S_, sc, cs);
+        if (int8) {
+            k::QsaDecKvPost a = kv_args(O[0], true, w.first[j]);
+            a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; a.page_table = x.table; a.host = host_of(x);
+            a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.block_pos = x.bpos; a.tail_snap = x.snap;
+            k::qsa_dec_kv_post(a, w.len[j], S_, sc, cs);
+            return;
+        }
+        // FP16 has no fused solo append: qsa_dec_kv_post dispatches kv_post_kernel with KV8 hardcoded true, so a
+        // single sequence stages it instead (decode/layer.cpp: normalize_rotate's rms_norm + rope, then the plain
+        // kv_append store). Mirror that per token, then run the indexer appends and the tail snapshot through the
+        // same block the segment route runs, asked for by name with part = 2 (no K/V, so KV8 is irrelevant).
+        const int f = w.first[j], n = w.len[j];
+        k::KvHostPools hh = host_of(x);   // production passes &st.host here (layer.cpp:1027): the mirror is a live path
+        for (int t = 0; t < n; ++t) {
+            const int r = f + t;
+            float* row = O[0].kcur + (size_t) r * NKV * HD;
+            k::native_qsa_rms_norm_weighted(row, knorm, row, HD, NKV, 1e-6f, cs);
+            k::native_rope_apply(row, row, NKV, HD, (int) S_.n_rot, sc, pos_k + (size_t) r * NKV, cs);
+            k::kv_append_step(x.kp, x.vp, x.table, steps + (size_t) r * k::kStepCount, row,
+                              vcur + (size_t) r * NKV * HD, S_, cs, &hh);
+        }
+        k::QsaDecKvPost a = kv_args(O[0], true, f);
+        a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.block_pos = x.bpos; a.tail_snap = x.snap; a.part = 2;
+        k::qsa_dec_kv_post(a, n, S_, sc, cs);
     };
     auto solo_rest = [&](const Window& w, int j, int l, bool int8) {
         Slot& x = A[l][w.slot[j]];
@@ -270,7 +315,7 @@ int main(int argc, char** argv) {
         return t;
     };
     auto seg_kv = [&](const Window& w, int l, bool int8) {
-        if (!int8) return;
+        // take_slot() gives each row its own slot's pools and page table, so nothing here depends on the format
         k::qsa_dec_kv_post_seg(kv_args(O[1], true, 0), seg_table(w, l), w.R, S_, sc, int8, cs);
     };
     auto seg_rest = [&](const Window& w, int l, bool int8) {
@@ -302,7 +347,7 @@ int main(int argc, char** argv) {
         if (d) std::printf("  %s: %zu differ\n", what, d);
         tot += d;
     };
-    auto cmp_state = [&](size_t& tot, bool big) {
+    auto cmp_state = [&](size_t& tot, bool big, bool pools, size_t* pool_diff, float* pool_worst) {
         for (int l = 0; l < NL; ++l)
             for (int i = 0; i < NSLOT; ++i) {
                 const Slot &a = A[l][i], &b = B[l][i];
@@ -320,13 +365,31 @@ int main(int argc, char** argv) {
                 cmp("host v codes", bad(a.hvq, b.hvq, ROWS * HD), tot);
                 cmp("host k scales", bad(a.hks, b.hks, ROWS * HD / 64), tot);
                 cmp("host v scales", bad(a.hvs, b.hvs, ROWS * HD / 64), tot);
+                if (!pools) continue;
+                cmp("k pool", fp16_drift(a.kp, b.kp, ROWS * HD, *pool_diff, *pool_worst), tot);
+                cmp("v pool", fp16_drift(a.vp, b.vp, ROWS * HD, *pool_diff, *pool_worst), tot);
+                cmp("k mirror", fp16_drift(a.hkp, b.hkp, ROWS * HD, *pool_diff, *pool_worst), tot);
+                cmp("v mirror", fp16_drift(a.hvp, b.hvp, ROWS * HD, *pool_diff, *pool_worst), tot);
             }
     };
 
     // ---- parity: windows of random segments
     auto parity = [&](const char* label, int nseg, const std::vector<int>& start, int windows, bool int8,
                       int max_rows) {
-        size_t tot = 0;
+        size_t tot = 0, pool_diff = 0;
+        float pool_worst = 0.f;
+        // Per-array and per-layer written counts, not one pooled number: `written > 0` was satisfied by a single cell
+        // of layer 0's k pool while layer 1, the v pools and both host mirrors went untested.  `clone(A)` seeds the
+        // mirrors identically, so a mirror nobody writes passes A-vs-B by construction; counting against the seed is
+        // the only thing that distinguishes "written identically" from "never written".
+        struct SeedArr { const char* name; uint16_t* Slot::* f; };
+        const SeedArr SEEDS[] = {{"kp", &Slot::kp}, {"vp", &Slot::vp}, {"hkp", &Slot::hkp}, {"hvp", &Slot::hvp}};
+        std::vector<std::vector<uint16_t>> seed;
+        if (!int8)
+            for (int l = 0; l < NL; ++l)
+                for (auto& sa : SEEDS)
+                    for (int i = 0; i < NSLOT; ++i) seed.push_back(down(A[l][i].*(sa.f), ROWS * HD));
+        size_t c_solo_kv = 0, c_solo_rest = 0, c_seg_kv = 0, c_seg_rest = 0;
         std::vector<int> pos0(NSLOT, 0);
         for (int i = 0; i < NSLOT; ++i) pos0[i] = start[i % start.size()];
         int rows_total = 0;
@@ -350,9 +413,49 @@ int main(int argc, char** argv) {
             for (int l = 0; l < NL; ++l) {
                 for (Out& o : O) { cpy(o.kcur, kcur0, (size_t) R * NKV * HD); cpy(o.qidx, qidx0, (size_t) R * IQ * ID); }
                 // the indexer appends of a layer-0 window are the commit's to redo: the snapshot keeps the pre-window tail
-                for (int j = 0; j < w.S; ++j) { solo_kv(w, j, l, int8); solo_rest(w, j, l, int8); }
+                // Which stage writes the FP16 pools, and in which arm: `solo_kv` writes arm A's slot pools
+                // (`Slot& x = A[l][w.slot[j]]`) while `seg_kv` writes arm B's through the seg table, so a probe that
+                // reads only A reports the segmented path as a no-op.  Baselines are taken before the window's first
+                // call: an empty first read discards every j == 0 write, which is what made the one-slot case read 0.
+                std::vector<std::vector<uint16_t>> snap(NSLOT), snapb(NSLOT);
+                auto note = [&](size_t& into) {
+                    if (int8) return;
+                    size_t c = 0;
+                    for (int i = 0; i < NSLOT; ++i) {
+                        auto now = down(A[l][i].kp, ROWS * HD);
+                        if (snap[i].size() == now.size())
+                            for (size_t q = 0; q < now.size(); ++q) c += now[q] != snap[i][q];
+                        snap[i] = std::move(now);
+                    }
+                    into += c;
+                };
+                auto note_b = [&](size_t& into) {
+                    if (int8) return;
+                    size_t c = 0;
+                    for (int j = 0; j < w.S; ++j) {
+                        const int i = w.slot[j];
+                        auto now = down(B[l][i].kp, ROWS * HD);
+                        if (snapb[i].size() == now.size())
+                            for (size_t q = 0; q < now.size(); ++q) c += now[q] != snapb[i][q];
+                        snapb[i] = std::move(now);
+                    }
+                    into += c;
+                };
+                if (!int8)
+                    for (int i = 0; i < NSLOT; ++i) {
+                        snap[i] = down(A[l][i].kp, ROWS * HD);
+                        snapb[i] = down(B[l][i].kp, ROWS * HD);
+                    }
+                for (int j = 0; j < w.S; ++j) {
+                    solo_kv(w, j, l, int8);
+                    note(c_solo_kv);
+                    solo_rest(w, j, l, int8);
+                    note(c_solo_rest);
+                }
                 seg_kv(w, l, int8);
+                note_b(c_seg_kv);
                 seg_rest(w, l, int8);
+                note_b(c_seg_rest);
                 ck(cudaStreamSynchronize(cs), "sync");
                 size_t d = 0;
                 cmp("kcur", bad(O[0].kcur, O[1].kcur, (size_t) R * NKV * HD), d);
@@ -366,22 +469,67 @@ int main(int argc, char** argv) {
                 if (d) std::printf("  window %d layer %d (S %d, R %d)\n", wi, l, w.S, R);
                 tot += d;
             }
-            if (int8) {
-                // commit the window's kept rows on a restored tail, then advance
-                for (int j = 0; j < w.S; ++j) commit_solo(w, j);
-                commit_seg(w);
-                ck(cudaStreamSynchronize(cs), "sync");
-            }
-            cmp_state(tot, false);
+            // the indexer commit is format-independent: the FP16 K/V pools are not its input
+            for (int j = 0; j < w.S; ++j) commit_solo(w, j);
+            commit_seg(w);
+            ck(cudaStreamSynchronize(cs), "sync");
+            cmp_state(tot, false, false, nullptr, nullptr);
             for (int j = 0; j < w.S; ++j) {
                 pos0[w.slot[j]] += w.len[j];
                 if (pos0[w.slot[j]] + 24 >= MAX_CELLS) pos0[w.slot[j]] = 3 + (int) (rng() % 40);
             }
         }
-        cmp_state(tot, true);
+        size_t touched = 0;
+        if (!int8) {
+            std::printf("\n  %s written cells, per array and layer:", label);
+            bool void_run = false;
+            bool mirror_inert = false;
+            for (int l = 0; l < NL; ++l)
+                for (int ai = 0; ai < 4; ++ai) {
+                    const SeedArr& sa = SEEDS[ai];
+                    size_t changed = 0;
+                    for (int i = 0; i < NSLOT; ++i) {
+                        const auto now = down(A[l][i].*(sa.f), ROWS * HD);
+                        // seed is laid out (layer, array, slot) and must be indexed per slot: a single `++si` per
+                        // array compared every slot against slot 0's noise, which invented 22-25M "writes" per array
+                        const std::vector<uint16_t>& sd = seed[((size_t) l * 4 + ai) * NSLOT + i];
+                        for (size_t q = 0; q < now.size(); ++q) changed += now[q] != sd[q];
+                    }
+                    std::printf(" L%d.%s=%zu", l, sa.name, changed);
+                    if (sa.f == &Slot::kp || sa.f == &Slot::vp) {
+                        if (changed == 0) void_run = true;   // the pool the append owns did not move
+                    } else if (changed == 0)
+                        mirror_inert = true;                 // nothing here writes the mirror: its A-vs-B line proves nothing
+                    touched += changed;
+                }
+            std::printf("\n");
+            if (void_run) {
+                std::printf("  %s: a pool the FP16 append owns was never written, this parity line is void\n", label);
+                ++tot;
+            }
+            if (mirror_inert)
+                std::printf("  %s: NOTE the host mirrors are untouched by these paths, so the mirror comparison is "
+                            "clone against clone and certifies nothing\n", label);
+            const size_t kv_total = c_solo_kv + c_solo_rest + c_seg_kv + c_seg_rest;
+            if (kv_total == 0) {
+                std::printf("  %s: no stage wrote a pool cell, this parity line is void\n", label);
+                ++tot;
+            }
+            std::printf("  %s: pool cells written per stage: solo_kv=%zu solo_rest=%zu seg_kv=%zu seg_rest=%zu\n", label,
+                        c_solo_kv, c_solo_rest, c_seg_kv, c_seg_rest);
+        }
+        cmp_state(tot, true, !int8, &pool_diff, &pool_worst);
         if (tot) ++g_fail;
-        std::printf("%-30s S %d %s, %d windows, %d rows: %s\n", label, nseg, int8 ? "int8" : "fp16", windows, rows_total,
+        // four arrays per slot are compared when the FP16 pools are in play: k and v pools, k and v host mirrors
+        const size_t pool_n = (size_t) NL * NSLOT * (int8 ? 0 : 4) * ROWS * HD;
+        if (!int8)
+            std::printf("  [fp16 pools: %zu of %zu differ, max |d| %.3g; %zu cells were actually rewritten, so %zu of "
+                        "the compared cells are untouched clone]",
+                        pool_diff, pool_n, pool_worst, touched, pool_n - touched);
+        std::printf("%-30s S %d %s, %d windows, %d rows: %s", label, nseg, int8 ? "int8" : "fp16", windows, rows_total,
                     tot ? "FAIL" : "bitwise");
+        if (!int8) std::printf("  [fp16 pools: %zu of %zu differ, max |d| %.3g]", pool_diff, pool_n, pool_worst);
+        std::printf("\n");
     };
     for (int mode = 1; mode >= 0; --mode) {
         parity("one sequence", 1, {1700}, 24, mode, 8);

@@ -55,12 +55,17 @@ struct Verifier::WindowRecorder {
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && v_.ple_stage();
     const bool dm = v_.dm_ != nullptr && (!v_.batch_rec_ || v_.batch_dm_);   // the device-planned tail (one group)
-    // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
-    // L2 at its end
-    const bool dec_hc = kernels::hc_fused_supported();
-    // on sm_89 (56 SMs, no PDL) fusing the FFN read + router holds all SMs and blocks shared_expert overlap;
-    // keep the attention-side read + inline q8_1 fused, and leave FFN read + router overlapped with shared_expert.
-    const bool dec_hc_ffn = (BASALT_CUDA_CC >= 90) && dec_hc;
+    // each hyper-connection read (and the FFN read's router on 512-expert Flash-Next) as one kernel; the next read's
+    // w_norm is prefetched into L2 at its end. Built for Flash-Next (2560/320) and Qwen4-35B-A3B (2048/256).
+    const bool dec_hc = kernels::hc_fused_supported() && g.hc == 4 &&
+                        ((g.n_embd == 2560 && g.hc_lr == 320) || (g.n_embd == 2048 && g.hc_lr == 256));
+    // on sm_89 (no PDL), fusing the FFN read + router on 512-expert Flash-Next delays shared_expert fork; on
+    // 256-expert Qwen4-35B-A3B the FFN read has no fused router so shared_expert still forks immediately after it.
+    // BASALT_HC_FFN=0/1 overrides for A/B benchmarking.
+    const bool dec_hc_ffn = dec_hc && [] (int64_t ne) {
+        if (const char* e = std::getenv("BASALT_HC_FFN")) return e[0] != '0';
+        return (BASALT_CUDA_CC >= 90) || (ne != 512);
+    }(NE);
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
     // is one of them or another plain kernel; never with the profile's stamps.
     const bool pdl = v_.pdl_rec_ && !v_.prof_on_;

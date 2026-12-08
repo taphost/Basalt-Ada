@@ -281,8 +281,15 @@ public:
     bool landed_need(uint32_t round, std::string& err);
     /// `f` runs on the calling thread of the next `run`, right after the window's graph is launched.
     void set_post_launch(std::function<void()> f) { post_launch_ = std::move(f); }
+    /// hands it over (empty if none) to run elsewhere: the next `run` no longer sees it.  The batch round takes it
+    /// on the windows' thread and gives the worker the copy, so `post_launch_` itself is only ever touched there.
+    std::function<void()> take_post_launch() {
+        std::function<void()> f = std::move(post_launch_);
+        post_launch_ = nullptr;
+        return f;
+    }
     /// runs it now if no window has since (a request ending)
-    void flush_post_launch() { if (post_launch_) { auto f = std::move(post_launch_); post_launch_ = nullptr; f(); } }
+    void flush_post_launch() { if (auto f = take_post_launch()) f(); }
     /// `f` runs on the calling thread of the next `run`, once the host has served the last layer's ring (every routed
     /// entry of the window has been counted) and before the window's end is awaited.
     void set_served_hook(std::function<void()> f) { served_hook_ = std::move(f); }
@@ -481,6 +488,11 @@ private:
     /// the commit, so the GDN kernels take slot identity as data.
     basalt::kernels::SegRow* h_segb_ = nullptr; basalt::kernels::SegRow* m_segb_ = nullptr;
     basalt::kernels::SegRow* segb_ = nullptr;
+    // each segment's first row alone (entries past the window's segments carry j = 1): the segment kernels launch one
+    // block row a segment instead of one a window row
+    basalt::kernels::SegRow* h_segf_ = nullptr; basalt::kernels::SegRow* m_segf_ = nullptr;
+    basalt::kernels::SegRow* segf_ = nullptr;
+    int segf_cap_ = 0;
     /// The QSA chain's segment tables (qsa_seg.hpp): one entry per row and per segment, staged with the segment table;
     /// the per-layer, per-slot pointers are uploaded once.
     basalt::kernels::QsaSeg* h_qseg_ = nullptr; basalt::kernels::QsaSeg* m_qseg_ = nullptr;
@@ -576,8 +588,15 @@ private:
     cudaGraphExec_t commit_exec_ = nullptr;
     struct SoloGraphs {
         cudaGraphExec_t exec[9] = {}, exec_nr[9] = {}, commit = nullptr;
+        bool stale[9] = {}, stale_nr[9] = {}, stale_commit = false;   // still pointed at an earlier session
     };
     std::map<SessionState*, SoloGraphs> solo_sets_;   // the solo graphs of the sessions not bound now
+    // One set of solo graphs serves the other sessions (the slots) besides init's: a session bound without its own takes
+    // that set, and each graph is pointed at it on its next capture (cudaGraphExecUpdate of the same work, no new memory).
+    SessionState* home_ss_ = nullptr;
+    bool stale_[9] = {}, stale_nr_[9] = {}, stale_commit_ = false;
+    /// `graph` into `ex`: an update of a graph that points at another session's state, else a new instance.
+    bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
@@ -655,6 +674,7 @@ private:
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
     float *z_ = nullptr, *y_ = nullptr;
+    float* gab_ = nullptr;                                    // a batch window's GDN gates: alpha [T][HV], then beta
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
     float* tail_snap_ = nullptr;                              // per QSA layer

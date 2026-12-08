@@ -84,12 +84,12 @@ void qsa_dec_kv_post_seg(const QsaDecKvPost& a, const QsaSegTable& t, int n, con
 void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
                           const QsaShapes& s, float* scores, void* stream, bool skip_identity = false);
 
-/// kv_stream_resolve over segments, INT8 pools: segment j's rows (their ids and steps from its first row on) resolve
-/// into its slot's map and the misses are copied from that slot's host copy into its pool, for each slot what
-/// kv_stream_resolve does over that slot's rows alone.  A segment with a negative slot or no rows, and a resident slot
-/// (null map), are skipped.  Capturable.  Every streamed slot holds at least kKvStreamMinSlots pages.
+/// kv_stream_resolve over segments (INT8 when `int8`, else FP16): segment j's rows (their ids and steps from its first
+/// row on) resolve into its slot's map and the misses are copied from that slot's host copy into its pool, for each slot
+/// what kv_stream_resolve does over that slot's rows alone.  A segment with a negative slot or no rows, and a resident
+/// slot (null map), are skipped.  Capturable.  Every streamed slot holds at least kKvStreamMinSlots pages.
 void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
-                           const QsaShapes& s, void* stream);
+                           const QsaShapes& s, void* stream, bool int8 = true);
 
 /// qsa_dec_attn over rows of different sequences (INT8 pools when `int8`, else FP16). Same outputs and scratch.
 void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int32_t* ids, const int32_t* steps,

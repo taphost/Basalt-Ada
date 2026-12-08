@@ -135,6 +135,13 @@ public:
     /// when it is on and holds no copy of them yet, the others are dropped), the checkpoint blocks kept for reuse are
     /// freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.
     void shed_if_low();
+    /// The memory trim (the `TRIM` command, POST /v1/trim; also run by the guard before it would stop a request):
+    /// parked conversations go to the disk tier, `deep` (between requests only) also writes the live conversation
+    /// there, then `trim_ram` gives memory back. Engine thread only. Returns the MiB free before and after.
+    std::pair<long long, long long> trim(bool deep, const char* why);
+    /// The give-backs that are safe from any thread: the mapped experts view, the pooled checkpoint blocks, the free
+    /// heap and the working set's unlocked pages. Returns the MiB it freed (by the OS reading).
+    long long trim_ram();
     /// From READY on the RAM guard watches MemAvailable against the reserve (--ram-reserve-mib); with 0 it never
     /// starts. The disk tier keeps a GiB above that floor either way.
     void start_guard();
@@ -146,6 +153,7 @@ public:
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
+    virtual void vram_commit_sweep() {}   // a model on Windows gives back the commit its GPU allocations are charged
     // ---- the console's figures (console_stats.hpp), once the server sends STATS
     ConsoleStats stats{};
     /// The model's expert counts so far (none for a dense model).
@@ -282,6 +290,7 @@ public:
     std::deque<std::string> in_lines{};
     bool in_eof{};
     std::atomic<bool> ram_stop{};
+    std::atomic<int64_t> ram_trim_ms{-1};   // when the guard last trimmed at RamLevel::Critical (steady ms; -1: not)
     uint64_t guard_floor{};
     uint64_t ready_avail{};
     uint64_t ready_rss{};

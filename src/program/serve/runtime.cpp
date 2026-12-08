@@ -33,14 +33,41 @@ void Runtime::shed_if_low() {
             basalt::log::info("basalt serve", "RAM guard: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
                               "to disk", parked, freed >> 20, to_disk);
     }
-    if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
-        basalt::log::info("basalt serve", "RAM guard: freed %zu MiB of checkpoint blocks kept for reuse",
-                          pooled >> 20);
+    const long long got = trim_ram();
+    basalt::log::info("basalt serve", "RAM guard: memory given back, %lld MiB free now (%+lld MiB)",
+                      (long long) (basalt::platform::available_memory() >> 20), got);
+}
+
+long long Runtime::trim_ram() {
     const uint64_t before = basalt::platform::available_memory();
+    basalt::platform::ram_guard_reclaim_now();   // the mapped experts view, whatever the reading
+    if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
+        basalt::log::info("basalt serve", "trim: freed %zu MiB of checkpoint blocks kept for reuse", pooled >> 20);
     basalt::platform::release_free_heap();
+    basalt::platform::trim_working_set();
     const uint64_t after = basalt::platform::available_memory();
-    basalt::log::info("basalt serve", "RAM guard: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
-                      (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
+    return ((long long) after - (long long) before) / (1ll << 20);
+}
+
+std::pair<long long, long long> Runtime::trim(bool deep, const char* why) {
+    const long long before = (long long) (basalt::platform::available_memory() >> 20);
+    size_t parked = 0, to_disk = 0, freed = 0, live = 0;
+    if (conversations) {
+        parked = conversations->size();
+        freed = conversations->clear();
+        for (auto& sc : conversations->take_spilled())
+            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+                disk.put(std::move(sc), kDiskQueueCap))
+                ++to_disk;
+    }
+    // between requests the live conversation also goes to the disk tier, so a restart resumes it from there
+    if (deep && disk.enabled()) live = spill_to_disk(false, SIZE_MAX);
+    const long long got = trim_ram();
+    const long long after = (long long) (basalt::platform::available_memory() >> 20);
+    basalt::log::info("basalt serve", "trim (%s): %zu parked conversations (%zu MiB) left RAM, %zu to disk, %zu live "
+                      "written to disk; %lld MiB free now (%+lld MiB, %+lld MiB from the give-backs)", why, parked,
+                      freed >> 20, to_disk, live, after, after - before, got);
+    return {before, after};
 }
 
 void Runtime::ckd_finish() {

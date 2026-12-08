@@ -11,16 +11,17 @@ namespace {
 // K/V beside Q, the shared expert beside the routed ones, the next step's hidden input beside the head); the same
 // kernels on the same inputs, so the same bits.
 constexpr bool dec_draft_par() { return true; }
-// Every hyper-connection read of those graphs (and the MLP read's router) as the one-kernel read, whose bits are
+// Every hyper-connection read of those graphs (and the MLP read's router on 2560/512) as the one-kernel read, whose bits are
 // fused_gr_read_multi's.
-bool dec_draft_hcf() {
+bool dec_draft_hcf(const ModelGeometry& g) {
     static const bool on = basalt::kernels::hc_fused_supported();
-    return on;
+    return on && g.hc == 4 && ((g.n_embd == 2560 && g.hc_lr == 320) || (g.n_embd == 2048 && g.hc_lr == 256));
 }
 
 // The one-kernel hyper-connection read of the rows fa[0..T) (rows at the layer's fixed strides)
-basalt::kernels::HcFusedArgs hcf_args(const basalt::kernels::FusedGrArgs* fa, int T, float* xn) {
+basalt::kernels::HcFusedArgs hcf_args(const basalt::kernels::FusedGrArgs* fa, int T, float* xn, int n_embd) {
     basalt::kernels::HcFusedArgs h;
+    h.n_embd = n_embd;
     h.T = T; h.R = fa[0].R; h.R_out = fa[0].R_out; h.apply = fa[0].apply;
     h.bo_prev = fa[0].bo_prev; h.inj_prev = fa[0].inj_prev;
     h.w_norm = fa[0].w_norm; h.w_down = fa[0].w_down; h.w_up = fa[0].w_up; h.w_inject = fa[0].w_inject;
@@ -63,9 +64,9 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
     const bool kv_par = par_ && full && !reuse_row && kv_fused;
     // chain-step kernels that start while the one before them still runs (the paths below all use the fused kernels)
     const bool pdl_ok = kv_par && !st_.kv_rot && qsa_dec_fused_supported(s) &&
-                        qsa_dec_attn_supported(qsa_attn_pools(st_), s) && par_ && dec_draft_hcf() && have_pre_;
+                        qsa_dec_attn_fused_route(qsa_attn_pools(st_), s) && par_ && dec_draft_hcf(g) && have_pre_;
     // in every full row the head's blocks start with the final mixer read (they read only weights before they wait)
-    const bool head_pdl = pdl_ok || (full && par_ && dec_draft_hcf());
+    const bool head_pdl = pdl_ok || (full && par_ && dec_draft_hcf(g));
     std::unique_ptr<PdlScope> psc;
     auto pscope = [&](bool first_plain) {
         psc.reset();
@@ -126,8 +127,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                     fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                     fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
                 }
-                if (par_ && dec_draft_hcf()) {
-                    HcFusedArgs h = hcf_args(fa, T, xn_);
+                if (par_ && dec_draft_hcf(g)) {
+                    HcFusedArgs h = hcf_args(fa, T, xn_, (int) g.n_embd);
                     if (hc_fused_q8_rows_ok()) { h.xq = xq_; q8_done = true; }   // mixed's q8_1 rows from the read
                     h.next_early = pdl_ok && q8_done;   // the query projection's blocks start with the read
                     hc_fused_read(h, cs);
@@ -204,7 +205,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         kv_open_ = false;
         pscope(true);   // the attention follows the join
         bool aq_done = false;
-        if (!st_.kv_rot && qsa_dec_attn_supported(pools, s)) {   // the gate in the merge writes the q8_1 rows
+        if (!st_.kv_rot && qsa_dec_attn_fused_route(pools, s)) {   // the gate in the merge writes the q8_1 rows
             aq_done = true;
             qsa_dec_attn(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs, qfull_, attn32_, (void*) xq_);
         } else {
@@ -230,9 +231,9 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
             }
-            if (par_ && dec_draft_hcf()) {   // the read with its write folded in, and the router when it is native
-                HcFusedArgs h = hcf_args(fa, T, xn_);
-                if ((mtp_n_expert_ == 512 || mtp_n_expert_ == 256) && (K == 10 || K == 8)) {
+            if (par_ && dec_draft_hcf(g)) {   // the read with its write folded in, and the router when it is native
+                HcFusedArgs h = hcf_args(fa, T, xn_, (int) g.n_embd);
+                if (g.n_embd == 2560 && mtp_n_expert_ == 512 && K == 10) {
                     h.w_router = bf16("mlp.gate.weight"); h.logits = logits_; h.ids = ids_; h.weights = w_;
                     routed = true;
                 }
@@ -264,7 +265,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         nsw.down_type = GGML_Q8_0; nsw.down_data = q8("mlp.shared_expert.down_proj.weight");
         nsw.q8_1 = xq_;
         const SForm none{};
-        const bool fold_write = par_ && dec_draft_hcf();   // the mixer read applies the write
+        const bool fold_write = par_ && dec_draft_hcf(g);   // the mixer read applies the write
         const cudaStream_t csh = sh_par ? cs2_ : cs;
         for (int t = 0; t < T; ++t) {
             shared_expert(nullptr, nullptr, none, nullptr, nullptr, nullptr, none, nullptr, nullptr, nullptr, none,
@@ -294,7 +295,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         if (!fold_write) fork_next_hidden();
         // ---- the final mixer and the main model's head
         bool mixer_q8 = false;
-        if (par_ && dec_draft_hcf()) {
+        if (par_ && dec_draft_hcf(g)) {
             pscope(false);   // after the combine
             FusedGrArgs fa[1];
             fa[0].R = R_; fa[0].R_out = R_; fa[0].apply = true; fa[0].bo_prev = y_; fa[0].inj_prev = inj2_;
@@ -303,7 +304,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             fa[0].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
             fa[0].w_inject = nullptr; fa[0].eps = EPS; fa[0].lo = lo_; fa[0].rs = rs_; fa[0].mixed = sample_;
             if (T != 1) { err = "mtp: the one-kernel mixer read runs one row"; return false; }
-            HcFusedArgs h = hcf_args(fa, 1, xn_);
+            HcFusedArgs h = hcf_args(fa, 1, xn_, (int) g.n_embd);
             if (hc_fused_q8_rows_ok()) { h.xq = xq_; mixer_q8 = true; }
             h.next_early = head_pdl;   // the head's blocks start with the read
             hc_fused_read(h, cs);

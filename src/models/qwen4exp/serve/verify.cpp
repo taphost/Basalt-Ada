@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/verify.cpp - verify operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/platform/vram_backing.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -202,21 +203,20 @@ int QfnRuntime::capture_windows() {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());
         return 1;
     }
-    // the solo windows of every slot session, so a lone request in any slot runs the solo path in place
+    // one shared set of solo windows for the non-0 slots (updated in place via cudaGraphExecUpdate when another slot
+    // runs alone), saving ~88 MiB of VRAM per extra slot on multi-slot servers
     if (o.serve && slot0_is_solo && o.batch > 1) {
         const auto tw = Clock::now();
         size_t free0 = 0, total0 = 0;
         basalt::core::gpu_mem_info(&free0, &total0);
-        for (int b = 1; b < o.batch; ++b) {
-            make_view(rviews[(size_t) b], b);
-            if (!ver.warm_session(&rviews[(size_t) b], err)) {
-                basalt::log::error("basalt serve", "capturing slot %d's solo windows failed: %s", b, err.c_str());
-                return 1;
-            }
+        for (int b = 1; b < o.batch; ++b) make_view(rviews[(size_t) b], b);
+        if (!ver.warm_session(&rviews[1], err)) {
+            basalt::log::error("basalt serve", "capturing shared slot solo windows failed: %s", err.c_str());
+            return 1;
         }
         size_t free1 = 0;
         basalt::core::gpu_mem_info(&free1, &total0);
-        basalt::log::info("basalt serve", "solo windows of %d more slot sessions captured in %.0f ms (%.1f MiB of VRAM)",
+        basalt::log::info("basalt serve", "shared solo windows for %d slot sessions captured in %.0f ms (%.1f MiB of VRAM)",
                      o.batch - 1, std::chrono::duration<double, std::milli>(Clock::now() - tw).count(),
                      (double) ((int64_t) free0 - (int64_t) free1) / 1048576.0);
     }
@@ -227,6 +227,18 @@ int QfnRuntime::capture_windows() {
     if (mtp_on && !mtp.prewarm(err)) {
         basalt::log::error("basalt serve", "capturing the draft graphs failed: %s", err.c_str());
         return 1;
+    }
+    if (o.release_vram_commit && basalt::platform::vram_backing_supported()) {
+        std::string why;
+        if (!basalt::platform::restore_vram_backing_on_suspend(why))
+            basalt::log::warn("basalt", "%s; a sleep may lose the VRAM", why.c_str());
+        const basalt::platform::BackingSweep sweep = basalt::platform::release_vram_backing();
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) vram_sweep_used = total_b - free_b;
+        else (void) cudaGetLastError();
+        basalt::log::info("basalt serve", "VRAM commit: %.2f GiB of VRAM backing given back to the commit (%llu regions; "
+                          "%.2f GiB kept, it holds pages)", (double) sweep.released_bytes / 1073741824.0,
+                          (unsigned long long) sweep.released_regions, (double) sweep.kept_bytes / 1073741824.0);
     }
     ple_table.rearm_keepalive();   // a long load must not lapse the SSD keep-alive window before the first request
     // the tiers' placement at READY, which PROBE adapt puts back

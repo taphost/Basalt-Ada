@@ -56,7 +56,8 @@ struct QsaDecQPost {
 };
 
 bool qsa_dec_fused_supported(const QsaShapes& s);
-void qsa_dec_kv_post(const QsaDecKvPost& a, int n, const QsaShapes& s, const RopeScaling& scaling, void* stream);
+void qsa_dec_kv_post(const QsaDecKvPost& a, int n, const QsaShapes& s, const RopeScaling& scaling, void* stream,
+                     bool int8 = true);
 void qsa_dec_q_post(const QsaDecQPost& a, int n, const QsaShapes& s, const RopeScaling& scaling, void* stream);
 
 }  // namespace basalt::kernels

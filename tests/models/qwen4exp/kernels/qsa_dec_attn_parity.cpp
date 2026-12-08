@@ -49,8 +49,10 @@ struct Pools {
 
 int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
-    const k::QsaShapes s = k::qsa_real_shapes();
+    k::QsaShapes s = k::qsa_real_shapes();
+    s.n_head = argc > 2 ? std::atoi(argv[2]) : 16;   // 16 (G=8, Qwen4-35B-A3B) or 24 (G=12, Flash-Next)
     const int H = (int) s.n_head_kv, D = (int) s.head_dim, NH = (int) s.n_head, P = (int) s.page_size;
+    const int G = NH / H;
     const int max_cells = 40000, pages = max_cells / P, MAXQ = 8;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -330,7 +332,7 @@ int main(int argc, char** argv) {
                 // CPU double reference
                 double max_ref = 0, e_old = 0, e_new = 0, e_vs_old = 0;
                 for (int h = 0; h < NH; ++h) {
-                    const int kvh = h / 12;
+                    const int kvh = h / G;
                     std::vector<double> sc;
                     std::vector<int> rowv;
                     for (int c = 0; c < w; ++c) {

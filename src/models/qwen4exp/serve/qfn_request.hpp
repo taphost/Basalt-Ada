@@ -223,6 +223,7 @@ private:
     bool parse_begin() override;
     float default_relax() const override;
     Flow prepare_image() override;
+    void sync_image_starts() override;
     bool prompt_begin() override;
     Flow set_sampling() override;
     void limit_parts() override;

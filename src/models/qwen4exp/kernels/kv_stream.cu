@@ -46,6 +46,17 @@ __host__ __device__ Runs runs_int8(const QsaAttnPools& slots, const KvHostPools&
     return r;
 }
 
+// The FP16 pools' runs: K and V (host and device callers).
+__host__ __device__ Runs runs_fp16(const QsaAttnPools& slots, const KvHostPools& host, const QsaShapes& s) {
+    const int rows = (int) (s.n_head_kv * s.page_size);
+    const int bytes = rows * (int) s.head_dim * 2;
+    Runs r{};
+    r.src[0] = (const uint8_t*) host.k_pool; r.dst[0] = (uint8_t*) slots.k_pool; r.len[0] = bytes;
+    r.src[1] = (const uint8_t*) host.v_pool; r.dst[1] = (uint8_t*) slots.v_pool; r.len[1] = bytes;
+    r.n = 2;
+    return r;
+}
+
 Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
     const int rows = (int) (s.n_head_kv * s.page_size);
     Runs r{};
@@ -57,10 +68,7 @@ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const 
     } else if (fmt == kKvInt8) {
         r = runs_int8(slots, host, s);
     } else {
-        const int bytes = rows * (int) s.head_dim * 2;
-        r.src[0] = (const uint8_t*) host.k_pool; r.dst[0] = (uint8_t*) slots.k_pool; r.len[0] = bytes;
-        r.src[1] = (const uint8_t*) host.v_pool; r.dst[1] = (uint8_t*) slots.v_pool; r.len[1] = bytes;
-        r.n = 2;
+        r = runs_fp16(slots, host, s);
     }
     return r;
 }
@@ -203,12 +211,13 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
 }
 
 // Grid (copy blocks, segments): segment blockIdx.y's misses into its slot's pool.
-__global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s) {
+__global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s, bool int8) {
     const QsaSeg sg = t.segs[blockIdx.y];
     if (sg.slot < 0 || sg.len <= 0) return;
     const QsaSegSlot& sl = t.slots[sg.slot];
     if (sl.map.ctl == nullptr) return;
-    copy_misses(sl.map, runs_int8(sl.pools(), sl.host, s), blockIdx.x, gridDim.x);
+    copy_misses(sl.map, int8 ? runs_int8(sl.pools(), sl.host, s) : runs_fp16(sl.pools(), sl.host, s),
+                blockIdx.x, gridDim.x);
 }
 
 __global__ void reset_kernel(KvStreamMap m) {
@@ -265,17 +274,21 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
 }
 
 void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
-                           const QsaShapes& s, void* stream) {
+                           const QsaShapes& s, void* stream, bool int8) {
     static_assert(kKvStreamMinSlots == RT, "a streamed slot's pool holds at least one sweep step");
     if (t.n_seg <= 0) return;
-    if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
+    if (int8 && s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
         basalt::log::error("basalt", "kv_stream: a block's scale run must be a multiple of 16 bytes");
+        std::exit(1);
+    }
+    if (!int8 && s.n_head_kv * s.page_size * s.head_dim * 2 % 16 != 0) {
+        basalt::log::error("basalt", "kv_stream: an FP16 block run must be a multiple of 16 bytes");
         std::exit(1);
     }
     // the slots' pool sizes live in the device table: the caller holds every streamed slot to kKvStreamMinSlots
     resolve_seg_kernel<<<t.n_seg, RT, 0, (cudaStream_t) stream>>>(t, ids, steps, (int) cap, (int) s.page_size);
     check("resolve seg");
-    copy_seg_kernel<<<dim3(96, (unsigned) t.n_seg), 128, 0, (cudaStream_t) stream>>>(t, s);
+    copy_seg_kernel<<<dim3(96, (unsigned) t.n_seg), 128, 0, (cudaStream_t) stream>>>(t, s, int8);
     check("copy seg");
 }
 

@@ -236,6 +236,17 @@ class Router:
                 svc.vram_reserve = reserve_mib
         return active.vram(reserve_mib)
 
+    def trim(self):
+        """POST /v1/trim: every loaded model's engine trims; the reply is the shown model's."""
+        active = self.shown()
+        for svc in self.services:
+            if svc is not active and svc.loaded():
+                try:
+                    svc.trim()
+                except (ValueError, EngineDied):
+                    pass
+        return active.trim()
+
     def start_telemetry(self) -> None:
         """One hardware sampler over the cards of every model; the speeds are the shown model's."""
         current = getattr(self.front, "telemetry", None)

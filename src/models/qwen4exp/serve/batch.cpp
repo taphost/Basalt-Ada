@@ -59,16 +59,19 @@ bool QfnRuntime::next_batch_window() {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
-        if (ba_job && ba_thr.finished()) { ba_thr.join(); ba_job = false; }
+        if (ba_job && ba_thr.finished()) ba_join();
         if (!ba_job) {
             if (xq_stage != 0) {
                 if (cudaEventQuery(adapt_ev) == cudaSuccess) {
                     const int was = xq_stage;
                     ok = xq_advance(true);
-                    if (ok && was == 1 && xq_stage == 2) {
-                        ba_thr.run([&] { ver.flush_post_launch(); });
-                        ba_job = true;
-                    }
+                    // the round takes the copies off the verifier on the windows' thread before handing them over,
+                    // so a solo window's launch cannot reach for them while the worker runs them
+                    if (ok && was == 1 && xq_stage == 2)
+                        if (auto copies = ver.take_post_launch()) {
+                            ba_thr.run(std::move(copies));
+                            ba_job = true;
+                        }
                     acted = true;
                 }
             } else if (ba_win % o.adapt_every == 0) {

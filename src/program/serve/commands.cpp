@@ -73,6 +73,7 @@ Flow Runtime::dispatch() {
             return Flow::next;
         }
     } else {
+        vram_commit_sweep();
         kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
         // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
@@ -85,6 +86,7 @@ Flow Runtime::dispatch() {
             got = r == 1;
             while (!got && !(got = try_next_line(line)) && disk.enabled() && spill_to_disk(false, 1) > 0) {}
             if (got) break;
+            shed_if_low();   // RAM fell below the guard while idle: trim now, not when the next request waits on it
             parking = parking && park_idle_engine(pe);
             if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
             if (!parking) break;
@@ -138,6 +140,18 @@ Flow Runtime::dispatch() {
         if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
         std::fflush(stdout);
         stats_tick(true);
+        return Flow::next;
+    }
+    // TRIM, between requests (the server's POST /v1/trim): parked and live conversations go to the disk tier and the
+    // engine gives back the RAM it can without a reload. Reply: TRIM before_mib=<free> after_mib=<free>.
+    if (line == "TRIM") {
+        if (batch_on()) {
+            std::printf("ERR TRIM: not while batch slots are decoding\n");
+        } else {
+            const auto [before, after] = trim(true, "command");
+            std::printf("TRIM before_mib=%lld after_mib=%lld\n", before, after);
+        }
+        std::fflush(stdout);
         return Flow::next;
     }
     if (line == "STATS") {   // the server's console: XSLOT and XMAP lines from now on (console_stats.hpp)

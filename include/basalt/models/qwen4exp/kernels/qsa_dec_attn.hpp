@@ -13,8 +13,13 @@
 
 namespace basalt::kernels {
 
-/// Supports FP16, INT8 and Q4_0 pools. Use qsa_decode_attn_batch for hybrid pools.
+/// Supports FP16, INT8 and Q4_0 pools (head ratio G=8 for Qwen4-35B-A3B and G=12 for Flash-Next).
+/// Use qsa_decode_attn_batch for hybrid pools.
 bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s);
+
+/// Whether the caller should take the fused gated merge (writing q8_1 rows inline). Enabled whenever
+/// qsa_dec_attn_supported() is true unless BASALT_QSA_FUSED=0 is set in the environment.
+bool qsa_dec_attn_fused_route(const QsaAttnPools& pools, const QsaShapes& s);
 
 /// qsa_decode_attn_batch's contract and scratch (qsa_decode_attn_scratch_floats(cap, s) floats per query).
 /// K and V pool bases must be 16-byte aligned for the asynchronous row copies.

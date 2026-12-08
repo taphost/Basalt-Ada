@@ -75,6 +75,7 @@ void Request::respell_prompt() {
         if (i < best_imgs->size()) runtime_.req_imgs[i].start = (*best_imgs)[i].start;
         else runtime_.req_imgs[i].start += delta;
     }
+    n = grown;   // the image hook below rebuilds the row table at the grown length
     sync_image_starts();
     if (req_reply > 0 && req_reply >= meet.resume) req_reply += delta;
     const std::string src = from_slot < 0
@@ -83,7 +84,6 @@ void Request::respell_prompt() {
                                            : "slot " + std::to_string(from_slot));
     basalt::log::info("basalt serve", "prompt kept the ids of %s from token %lld on: the same bytes in other pieces "
                       "(%+lld tokens)", src.c_str(), (long long) from, (long long) delta);
-    n = grown;
 }
 
 Flow Request::restore() {

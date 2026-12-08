@@ -291,7 +291,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     if "tokenizer/chat_template.jinja" in m.sections and \
             m.read("tokenizer/chat_template.jinja").decode("utf-8") != kv.get("tokenizer.chat_template"):
         bad("tokenizer/chat_template.jinja differs from the GGUF's template")
-    if not meta.get("license", {}).get("text"):
+    lic = meta.get("license", {})
+    if not lic.get("text") and lic.get("name", "").lower() != "apache-2.0":
         bad("meta.license has no text")
     eng = meta.get("engram")
     if eng and eng["bytes"] != m.section(eng["section"])[1]:

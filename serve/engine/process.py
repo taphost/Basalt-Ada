@@ -130,7 +130,7 @@ def relay_auto_flags(line: str) -> bool:
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
-                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "ENC ", "VIDEO ") + CONSOLE_LINES
+                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRIM ", "ENC ", "VIDEO ") + CONSOLE_LINES
 
 
 def log_unparsed(line: str, log) -> None:
@@ -744,6 +744,12 @@ class ProcessEngine:
         figures. Caller holds the service FIFO. ValueError carries the engine's refusal."""
         return self._vram_command("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}"), timeout)
 
+    def trim(self, timeout: float = 300.0) -> dict:
+        """TRIM: parked and live conversations go to the disk tier and the engine gives back the RAM it can without a
+        reload; returns {"before_mib", "after_mib"} (free RAM). Caller holds the service FIFO. ValueError carries the
+        engine's refusal."""
+        return self._vram_command("TRIM", timeout, reply="TRIM ")
+
     def can_sleep(self) -> bool:
         return suspend.available()
 
@@ -792,8 +798,8 @@ class ProcessEngine:
         """The ids the engine ends a reply on (INFO eos_ids=a,b)."""
         return {int(i) for i in str(self.info.get("eos_ids") or "").split(",") if i}
 
-    def _vram_command(self, command: str, timeout: float) -> dict:
-        """Send a VRAM, SLEEP or WAKE command and read its VRAM line."""
+    def _vram_command(self, command: str, timeout: float, reply: str = "VRAM ") -> dict:
+        """Send a VRAM, SLEEP, WAKE or TRIM command and read its reply line (`reply`: its first word)."""
         if not self.alive():
             raise EngineDied("the engine is not running")
         what = command.split()[0]
@@ -814,11 +820,13 @@ class ProcessEngine:
             line = line.strip()
             if line.startswith("ERR"):
                 raise ValueError(line[4:].strip() or f"the engine refused the {what} command")
-            if line.startswith("VRAM "):
+            if line.startswith(reply):
                 out = {}
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
                     out[k] = int(v) if v.lstrip("-").isdigit() else v
+                if reply != "VRAM ":
+                    return out
                 self.info.update({k: out[k] for k in ("expert_slots", "vram_free_mib") if k in out})
                 self.info["vram"] = out
                 return out

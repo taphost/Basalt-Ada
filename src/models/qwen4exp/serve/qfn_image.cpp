@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
+#include "../../../program/serve/prefix_anchor.hpp"
 #include "basalt/vision/mrope_positions.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -95,6 +96,24 @@ Flow QfnRequest::prepare_image() {
     }
     runtime_.sp.embd_rows = geni ? runtime_.row_ptr.data() : nullptr;
     return Flow::proceed;
+}
+
+void QfnRequest::sync_image_starts() {
+    // A splice moved the images' starts; the rows in img_rows did not move.  Rebuild the row table at
+    // the new positions so prefill reads each image's rows from its new pad run.
+    if (runtime_.sp.embd_rows == nullptr) return;
+    runtime_.row_ptr.assign((size_t) n, nullptr);
+    size_t off = 0;
+    for (const auto& im : runtime_.req_imgs) {
+        const int64_t len = pad_run_len(ids32.data(), n, im.start);
+        for (int64_t j = 0; j < len; ++j) {
+            const int64_t p = im.start + j;
+            if (p >= 0 && p < n)
+                runtime_.row_ptr[(size_t) p] = runtime_.img_rows.data() + off + (size_t) j * (size_t) runtime_.g.n_embd;
+        }
+        off += (size_t) len * (size_t) runtime_.g.n_embd;
+    }
+    runtime_.sp.embd_rows = runtime_.row_ptr.data();
 }
 
 }  // namespace basalt::models::qwen4exp::serve

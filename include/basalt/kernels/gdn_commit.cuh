@@ -106,7 +106,8 @@ __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per
 // The grid-stride items with the next state item's loads issued before the current item runs (n <= MAXT rows).
 template <int MAXT>
 __device__ __forceinline__ void commit_layers_body(const GdnCommitLayers& a, int n, int conv_blocks) {
-    const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = per_layer * a.n_layers;
+    const int per_state = a.conv_only ? 0 : a.h_v * (S / 32);
+    const int per_layer = per_state + conv_blocks, total = per_layer * a.n_layers;
     const int step = gridDim.x;
     CommitPre<MAXT> cur, nxt;
     bool cur_state = (int) blockIdx.x < total && (int) blockIdx.x % per_layer < per_state;

@@ -133,6 +133,12 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // synchronizes the context and can wait on a window kernel that waits on the load, so batched serving loads every
     // kernel up front.  An explicit CUDA_MODULE_LOADING wins.
     if (o.serve && o.batch >= 2 && !module_loading_set) basalt::platform::set_env("CUDA_MODULE_LOADING", "EAGER");
+    // cuBLAS allocates a default workspace pool with each handle. A model whose handles all run on workspaces of their
+    // own never uses it, so it gets the smallest pool the cuBLAS guide names. Such a handle keeps that only while it sets
+    // its workspace after every cublasSetStream (which resets the handle to the default pool). An explicit
+    // CUBLAS_WORKSPACE_CONFIG wins.
+    if (adapter != nullptr && adapter->blas_own_workspaces() && std::getenv("CUBLAS_WORKSPACE_CONFIG") == nullptr)
+        basalt::platform::set_env("CUBLAS_WORKSPACE_CONFIG", ":16:8");
     return std::nullopt;
 }
 
