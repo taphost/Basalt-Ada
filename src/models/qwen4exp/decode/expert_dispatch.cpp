@@ -77,19 +77,20 @@ void expert_pool_dispatch(void* user, const float*, const int32_t*, const float*
 
 namespace {
 // the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`, `first_of`)
-// are fixed arrays of this many entries: MAXT tokens of the model's 10 routed experts must fit, and a larger k is
-// refused at run time rather than written past them.
-constexpr int64_t kMaxWindowEntries = 128;
-static_assert(basalt::kernels::cpu::MAXT * 10 <= kMaxWindowEntries, "a verify window's entries overflow the tables");
+// are fixed arrays of this many entries: kMaxWindowRows tokens of the model's 10 routed experts must fit, and a larger k
+// is refused at run time rather than written past them.
+constexpr int64_t kMaxWindowRows = 64;
+constexpr int64_t kMaxWindowEntries = kMaxWindowRows * 10;
+constexpr int kGroupMaxEntries = 8;
 }  // namespace
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out) {
     using namespace basalt::kernels::cpu;
     if (d.failed) return;
-    if (n_tok < 1 || n_tok > MAXT) {
+    if (n_tok < 1 || n_tok > kMaxWindowRows) {
         d.failed = true;
-        d.fail = "a verify window has more tokens than the multi-token expert kernel takes";
+        d.fail = "a verify window has more tokens than the expert pool's window tables hold";
         d.fail_layer = d.layers;
         return;
     }
@@ -100,12 +101,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         return;
     }
     const int64_t Hn = basalt::core::active_geometry().n_embd;
-    if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) MAXT);
+    if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) std::max<int64_t>(n_tok, MAXT));
     const ExpertLayout& lay = expert_layout();
     const bool native = lay.native;
-    if (native && d.nact_multi.size() < (size_t) MAXT * kNativeActBytes) d.nact_multi.resize((size_t) MAXT * kNativeActBytes);
+    if (native && d.nact_multi.size() < (size_t) std::max<int64_t>(n_tok, MAXT) * kNativeActBytes)
+        d.nact_multi.resize((size_t) std::max<int64_t>(n_tok, MAXT) * kNativeActBytes);
     if (d.job_of.size() != (size_t) d.n_expert) d.job_of.assign((size_t) d.n_expert, (int16_t) -1);
-    if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (MAXT * k));
+    if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (n_tok * k));
     const auto c0 = std::chrono::steady_clock::now();
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
@@ -167,29 +169,54 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) kind[i] = kd;
             if (kd != 0) continue;                 // the VRAM groups first; the PCIe groups below
+            // a group of more entries than the grouped kernels keep (kGroupMaxEntries) is several groups of one blob
             P.ptr[groups] = ptr;
             P.start[groups] = entries;
+            int in_group = 0;
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) {
+                    if (in_group == kGroupMaxEntries) {
+                        ++groups;
+                        P.ptr[groups] = ptr;
+                        P.start[groups] = entries;
+                        in_group = 0;
+                    }
                     P.dst[entries] = (int32_t) i;
                     P.tok[entries] = (int32_t) (i / k);
                     ++entries;
+                    ++in_group;
                 }
             ++groups;
         }
         P.start[groups] = entries;
-        for (int q = 0; q < fetches; ++q) {       // the PCIe groups: the arena alias, entries after the VRAM ones
+        struct Fetch { int64_t i0; int part; };
+        Fetch pcie_q[64];
+        int n_pcie_groups = 0;
+        for (int q = 0; q < fetches && n_pcie_groups < 64; ++q) {
             const int64_t i0 = pcie_i0[q];
-            P.ptr2[q] = (unsigned long long) d.src->device_alias(d.layers, ids[i0]);
-            P.start2[q] = entries;
+            int cnt = 0;
             for (int64_t i = i0; i < n; ++i)
-                if (first_of[i] == i0) {
-                    P.dst[entries] = (int32_t) i;
-                    P.tok[entries] = (int32_t) (i / k);
-                    ++entries;
-                }
+                if (first_of[i] == i0) ++cnt;
+            for (int part = 0; part * kGroupMaxEntries < cnt && n_pcie_groups < 64; ++part)
+                pcie_q[n_pcie_groups++] = Fetch{i0, part};
             ++d.pcie_experts;
         }
+        for (int q = 0; q < n_pcie_groups; ++q) {       // the PCIe groups: the arena alias, entries after the VRAM ones
+            const int64_t i0 = pcie_q[q].i0;
+            P.ptr2[q] = (unsigned long long) d.src->device_alias(d.layers, ids[i0]);
+            P.start2[q] = entries;
+            int seen = 0;
+            for (int64_t i = i0; i < n; ++i)
+                if (first_of[i] == i0) {
+                    if (seen / kGroupMaxEntries == pcie_q[q].part) {
+                        P.dst[entries] = (int32_t) i;
+                        P.tok[entries] = (int32_t) (i / k);
+                        ++entries;
+                    }
+                    ++seen;
+                }
+        }
+        fetches = n_pcie_groups;
         P.start2[fetches] = entries;
         P.counts[0] = groups;
         P.counts[1] = entries;
@@ -260,6 +287,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 }
                 ++d.cache_refused;
                 int16_t& jo = d.job_of[(size_t) e];
+                if (jo >= 0 && (jo < kMaxWindowEntries ? ram_jobs[jo].nt : ssd_jobs[jo - kMaxWindowEntries].nt) == MAXT)
+                    jo = -1;
                 if (jo < 0) {
                     const uint8_t* rb = d.src->resident_blob(d.layers, e);
                     if (rb != nullptr) {
@@ -332,6 +361,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 }
                 ++d.cache_refused;
                 int16_t& jo = d.job_of[(size_t) e];
+                if (jo >= 0 && d.jobs_multi[(size_t) jo].nt == MAXT)
+                    jo = -1;
                 if (jo < 0) {
                     const uint8_t* b = d.src->blob(d.layers, e);
                     if (b == nullptr) {

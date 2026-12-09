@@ -169,15 +169,14 @@ int sessions(Context& context) {
     }
 
     uint64_t solo_kv_bytes = 0;   // the solo session's state on CUDA0, reported once it is known to be a session of its own
-    // ---- THE ELASTIC KV.  A server on one GPU backs only the first core::kElasticKvBase cells of each session's K/V pools at
-    // start; the rest of their VRAM goes to the expert cache as its tail, and a request that needs more cells takes
-    // them back from that tail (kv_fit below), so a short request decodes with the larger cache.  Not with KV
-    // streaming (its pools are a fixed set of VRAM pages) nor with --vram-elastic (that resizes the same tail).
-    // With --batch a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
-    // whole base out of the expert cache.
+    // ---- THE ELASTIC KV.  A server on one GPU backs only the first core::kElasticKvBase cells of each session's
+    // elastic arrays at start (K/V pools + indexer + RoPE in mode 0; indexer + RoPE in streamed mode 1); the rest of
+    // their VRAM goes to the expert cache as its tail, and a request that needs more cells takes them back from that
+    // tail (kv_fit below), so a short request decodes with the larger cache.  Not with --vram-elastic (that resizes
+    // the same tail).  With --batch a session's base is smaller: the slots' sessions are many, and an idle or short one
+    // would hold its whole base out of the expert cache.
     const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
-    const int64_t kv_floor = o.serve && !multi_gpu && o.kv_resident == 0 && !o.vram_elastic &&
-                             o.max_context > kv_base ? kv_base : 0;
+    const int64_t kv_floor = o.serve && !multi_gpu && !o.vram_elastic && o.max_context > kv_base ? kv_base : 0;
     basalt::core::qsa_set_kv_elastic(kv_floor);
     // ---- CUDA0's session, and the stages' sessions: sized to each device's own layer range (the carve).  A
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
@@ -259,7 +258,7 @@ int sessions(Context& context) {
     if (o.batch != 0) {
         // one slot of a KV format batch windows cannot read is no slot: requests run one at a time, as without --batch
         const char* off = !o.serve ? "it needs --serve" : o.batch < 1 ? "it needs 1 or more slots"
-                        : o.batch == 1 && !cli::kv_batch_refusal(o.kv, 2).empty() ? "one slot runs batch windows only with --kv int8"
+                        : o.batch == 1 && !cli::kv_batch_refusal(o.kv, 2, o.kv_resident).empty() ? "one slot runs batch windows only with --kv fp16, --kv int8, or resident --kv q4_0"
                         : split_same ? "it needs each stage of a layer split on its own GPU" : nullptr;
         if (off != nullptr) {
             basalt::log::warn("basalt generate", "--batch %d is off: %s", o.batch, off);
@@ -267,7 +266,7 @@ int sessions(Context& context) {
         }
     }
     if (o.batch > 0) {
-        const std::string why = cli::kv_batch_refusal(o.kv, o.batch);
+        const std::string why = cli::kv_batch_refusal(o.kv, o.batch, o.kv_resident);
         if (!why.empty()) {
             basalt::log::error("basalt generate", "%s", why.c_str());
             return 1;
@@ -446,7 +445,8 @@ int sessions(Context& context) {
     const bool dflash2_on = o.dflash2;
     if (dflash2_on) {
         const basalt::core::OnDevice on0(0);
-        if (!dflash2.load(model_file, g, &native_head, std::max({o.spec, o.batch, 2}), *context.reads, err)) {
+        if (!dflash2.load(model_file, g, &native_head, basalt::kernels::verify_window_rows(o.batch, o.spec),
+                          *context.reads, err, o.batch)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }

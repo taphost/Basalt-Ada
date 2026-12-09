@@ -8,6 +8,7 @@
         [--dense-q6k] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf
     python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
+    python3 tools/convert/convert.py --legacy-pack --into PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from DEEPSEEK.basalt --checkpoint DIR --out MODEL.basalt [--stream-shards] \\
@@ -1055,6 +1056,10 @@ def main():
                     help="hy4flash: from the BF16 GGUF, the routed experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
     ap.add_argument("--dense-q6k", action="store_true", help="with --nvfp4: the attention, shared-expert and dense FFN projections as Q6_K")
     ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly or --mtp-gguf: add it to this pack, whose other sections stay as they are")
+    ap.add_argument("--legacy-pack", action="store_true",
+                    help="with --into and --undo-dir: backfill hc8 (from hc_fp8), gguf_extra (from dense_i8/head_i8) and "
+                         "dflash2/data (from the tensors-format dflash2) into a newer-upstream qwen4exp pack this fork "
+                         "otherwise refuses; see tools/convert/legacy_pack.py")
     ap.add_argument("--mtp-gguf", metavar="GGUF", help="with --into and --undo-dir: attach quantized MTP dense tensors from source GGUF as mtp/gguf")
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
     ap.add_argument("--roll-back", action="store_true", help="with --into and --undo-dir: restore the pack as it was")
@@ -1098,8 +1103,8 @@ def main():
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
     if a.into or a.roll_back or a.undo_dir:
-        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.mtp_gguf) + bool(a.mmproj) + bool(a.dflash2) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k:
-            ap.error("--into takes --undo-dir and one of --dspark, --dfly, --mtp-gguf, --mmproj, --dflash2 or --roll-back, and nothing else")
+        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.mtp_gguf) + bool(a.mmproj) + bool(a.dflash2) + bool(a.legacy_pack) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k:
+            ap.error("--into takes --undo-dir and one of --dspark, --dfly, --mtp-gguf, --mmproj, --dflash2, --legacy-pack or --roll-back, and nothing else")
         if a.dfly:
             from dfly_attach import add_dfly
             add_dfly(a, source_record)
@@ -1110,6 +1115,9 @@ def main():
         elif a.dflash2:
             from dflash2_qwen4 import add_dflash2_qwen4
             add_dflash2_qwen4(a, die)
+        elif a.legacy_pack:
+            from legacy_pack import add_legacy_pack
+            add_legacy_pack(a, die)
         else:
             add_dspark(a)
         return

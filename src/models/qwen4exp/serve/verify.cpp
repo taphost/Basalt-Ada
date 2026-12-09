@@ -59,8 +59,9 @@ int QfnRuntime::init_verify() {
     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
     pipe_on = pipe_want && n_stages == 2;
 
+    const int win_t = o.window_rows > 0 ? o.window_rows : basalt::kernels::verify_window_rows(o.batch, o.spec);
     if (n_stages > 1) {
-        const size_t hb = (size_t) basalt::kernels::kVerifyMaxT *
+        const size_t hb = (size_t) win_t *
                           (size_t) basalt::core::Verifier::handoff_floats(g) * sizeof(float);
         std::vector<float*> hand((size_t) n_stages - 1, nullptr);
         for (float*& h : hand) {
@@ -87,7 +88,7 @@ int QfnRuntime::init_verify() {
         for (int st = 1; st < n_stages; ++st) {
             bool ok_s = false;
             if (split_same) {
-                ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err);
+                ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_t, err);
             } else {
                 GpuStage& gs = *stages[(size_t) st - 1];
                 const basalt::core::OnDevice on(gs.dev);
@@ -99,7 +100,7 @@ int QfnRuntime::init_verify() {
                 vs.slot_off = gs.cache.slot_offsets();
                 vs.n_slots = gs.cache.slots();
                 if (!fixed_experts(vs, gs.dev)) return 1;
-                ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, std::max({o.spec, o.batch, 2}), err);
+                ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, win_t, err);
                 split_drive.cache_base[st] = gs.cache.device_slot(0);
                 split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
                 split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
@@ -138,7 +139,7 @@ int QfnRuntime::init_verify() {
             vs.slot_off = gs.cache.slot_offsets();
             vs.n_slots = gs.cache.slots();
             if (!fixed_experts(vs, gs.dev)) return 1;
-            if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, std::max({o.spec, o.batch, 2}), err)) {
+            if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, win_t, err)) {
                 basalt::log::error("basalt serve", "pipelined windows, stage 2: %s", err.c_str());
                 return 1;
             }
@@ -161,7 +162,7 @@ int QfnRuntime::init_verify() {
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
     ver.set_dflash2(dflash2_on ? &dflash2 : nullptr);
     sp.set_dflash2(dflash2_on ? &dflash2 : nullptr);
-    if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err) ||
+    if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_t, err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err))) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
@@ -169,7 +170,7 @@ int QfnRuntime::init_verify() {
     if (window_arena_planned != 0 && ver.arena_held() != window_arena_planned)
         basalt::log::warn("basalt serve", "verify window arena %.1f MiB, the expert cache was sized for %.1f MiB",
                           (double) ver.arena_held() / 1048576.0, (double) window_arena_planned / 1048576.0);
-    if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err)) {
+    if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_t, err)) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
         return 1;
     }
@@ -201,6 +202,10 @@ int QfnRuntime::capture_windows() {
     // every window width's graph is captured before READY, not by the first request that needs it
     if (o.serve && stages.empty() && !ver.warm_graphs(err)) {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());
+        return 1;
+    }
+    if (dflash2_on && stages.empty() && !dflash2.warm_commit(main_stream, err)) {
+        basalt::log::error("basalt serve", "warming DFlash2 commit failed: %s", err.c_str());
         return 1;
     }
     // one shared set of solo windows for the non-0 slots (updated in place via cudaGraphExecUpdate when another slot

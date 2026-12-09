@@ -93,7 +93,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             if (!z_fork) dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
         }
         dec_gdn_rec_seg_split(ra, v_.segf_, (size_t) gi * gdn_floats, std::min(n, v_.segf_cap_),
-                              std::min(n, kVerifyMaxT), n, cs, nullptr, 0, 0, v_.gab_, !z_fork);
+                              std::min(n, kVerifySegMaxT), n, cs, nullptr, 0, 0, v_.gab_, !z_fork);
         if (z_fork) {
             cudaStreamWaitEvent(cs, v_.ev_join_, 0);
             dec_gdn_rec_norm(ra, n, cs);
@@ -117,10 +117,10 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     const bool pair_ok = want_pair &&
                          kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
                          ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
-    const int gdnf = ((!v_.batch_rec_ || (BASALT_CUDA_CC >= 90 && pair_ok)) && dec_gdn_rec_supported((int) N) && n <= kVerifyMaxT) ? dec_gdnf_mode() : 0;
+    const int gdnf = ((!v_.batch_rec_ || (BASALT_CUDA_CC >= 90 && pair_ok)) && dec_gdn_rec_supported((int) N) && (v_.batch_rec_ || n <= kVerifySegMaxT)) ? dec_gdnf_mode() : 0;
 #if BASALT_CUDA_CC >= 90
     auto rec = [&](const DecRecArgs& ra) {
-        if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, n, cs);
+        if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, std::min(n, kVerifySegMaxT), cs);
         else dec_gdn_rec(ra, n, cs);
     };
 #else

@@ -41,6 +41,14 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
             bool r = false;
             std::unique_lock<std::mutex> lk(mail.mu);
             mail.job = [&] {
+                if (runtime_.dflash2_on) {
+                    if (!runtime_.dflash2.commit_prefill(p0, T, b0, runtime_.main_stream, ce) ||
+                        cudaStreamSynchronize(runtime_.main_stream) != cudaSuccess) {
+                        if (ce.empty()) ce = "overlapped dflash2 commit_prefill failed";
+                        r = false;
+                        return;
+                    }
+                }
                 r = orig_chunk ? orig_chunk(R_rows, T, p0, ce) : true;
                 if (!r || yield_req < 0) return;
                 // a shorter request waits: the read stops after this chunk (the draft layer has it) when the
@@ -61,6 +69,7 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
             return r;
         };
         runtime_.sp.should_stop = [&] { return abort_read.load() || (orig_stop && orig_stop()); };
+        runtime_.sp.set_dflash2_defer_commit(true);
         runtime_.ov_active = true;
         std::thread th([&] {
             const basalt::core::OnDevice on(0);
@@ -122,6 +131,7 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         }
         th.join();
         runtime_.ov_active = false;
+        runtime_.sp.set_dflash2_defer_commit(false);
         basalt::log::info("basalt batch", "overlapped prompt read: %lld windows (%.1f ms avg, %.0f ms max) beside "
                              "%lld chunk jobs run between windows (%.1f ms avg, %.0f ms max)",
                      (long long) ov_wins, ov_wins ? ov_win_ms / (double) ov_wins : 0.0, ov_win_max,

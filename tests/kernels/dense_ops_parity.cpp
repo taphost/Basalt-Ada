@@ -70,6 +70,8 @@ int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
     cudaStreamCreate(&S);
+    int cc_major = 0;
+    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
     const int H = 5120, FF = 17408, T = 8;
     {   // rms_norm_rows into a strided output
         auto x = randn((size_t) T * H), w = randn(H, 0.2f);
@@ -104,6 +106,20 @@ int main() {
             want[i] = a / (1 + std::exp(-a)) * b;
         }
         report("swiglu_scaled", h, want, 1e-4);
+        // swiglu_bf16: bitwise swiglu_scaled(sg=null, su=null) then to_bf16
+        float* dh1 = nullptr;
+        uint16_t *dhb = nullptr, *dhb_ref = nullptr;
+        cudaMalloc(&dh1, (size_t) T * FF * 4);
+        cudaMalloc(&dhb, (size_t) T * FF * 2);
+        cudaMalloc(&dhb_ref, (size_t) T * FF * 2);
+        basalt::kernels::swiglu_scaled(dg, du, nullptr, nullptr, dh1, T, FF, FF, S);
+        basalt::kernels::to_bf16(dh1, dhb_ref, (int64_t) T * FF, S);
+        basalt::kernels::swiglu_bf16(dg, du, dhb, T, FF, FF, S);
+        auto hb = down(dhb, (size_t) T * FF), hb_ref = down(dhb_ref, (size_t) T * FF);
+        const bool swiglu_bit = std::memcmp(hb.data(), hb_ref.data(), hb.size() * 2) == 0;
+        std::printf("swiglu_bf16             %s\n", swiglu_bit ? "bitwise" : "FAIL");
+        if (!swiglu_bit) ++fails;
+        cudaFree(dh1); cudaFree(dhb); cudaFree(dhb_ref);
     }
     {   // bf16_rows_dot (the GDN gates' and the selector's projections)
         const int N = 96;
@@ -125,7 +141,7 @@ int main() {
             }
         report("bf16_rows_dot", y, want, 3e-4);   // tf32 tensor cores: two-term x, but the mma accumulates below fp32
     }
-    {   // gdn_gating_proj against bf16_rows_dot + gdn_gates and a double reference, a 2,048-row chunk and a ragged one
+    if (cc_major >= 9) {   // gdn_gating_proj against bf16_rows_dot + gdn_gates and a double reference, a 2,048-row chunk and a ragged one
         const int HV = 48, N = 2 * HV;
         std::vector<uint16_t> w((size_t) N * H);
         for (auto& v : w) v = bf(0.02f * nd(rng));
@@ -188,6 +204,8 @@ int main() {
                 }
             }
         }
+    } else {
+        std::printf("gdn_gating_proj        skipped (cc_major=%d < 9)\n", cc_major);
     }
     {   // gdn_conv at a 2,048-row chunk: timing and its bandwidth (the fp32 traffic bound: a float4 variant gained 8% and was dropped)
         const int C = 10240, Tc = 2048;
@@ -220,6 +238,51 @@ int main() {
                 want[(size_t) t * H + c] = a;
             }
         report("dyn_conv2", y, want, 1e-5);
+        // dyn_conv2_add: bitwise dyn_conv2 + add_scaled(null)
+        auto res = randn((size_t) T * H);
+        float *dref = up(res), *dadd = up(res);
+        basalt::kernels::add_scaled(dref, dy, nullptr, (int64_t) T * H, S);
+        basalt::kernels::dyn_conv2_add(dx, dd + 2 * groups, LD, db, dadd, T, H, G, S);
+        auto vref = down(dref, (size_t) T * H), vadd = down(dadd, (size_t) T * H);
+        const bool add_bit = std::memcmp(vadd.data(), vref.data(), vadd.size() * 4) == 0;
+        std::printf("dyn_conv2_add           %s\n", add_bit ? "bitwise" : "FAIL");
+        if (!add_bit) ++fails;
+        // dyn_conv2_bf16: bitwise dyn_conv2 + to_bf16
+        uint16_t *dy16 = nullptr, *dref16 = nullptr;
+        cudaMalloc(&dy16, (size_t) T * H * 2);
+        cudaMalloc(&dref16, (size_t) T * H * 2);
+        basalt::kernels::to_bf16(dy, dref16, (int64_t) T * H, S);
+        basalt::kernels::dyn_conv2_bf16(dx, dd + 2 * groups, LD, db, dy16, T, H, G, S);
+        auto y16 = down(dy16, (size_t) T * H), ref16 = down(dref16, (size_t) T * H);
+        const bool bf16_bit = std::memcmp(y16.data(), ref16.data(), y16.size() * 2) == 0;
+        std::printf("dyn_conv2_bf16          %s\n", bf16_bit ? "bitwise" : "FAIL");
+        if (!bf16_bit) ++fails;
+        cudaFree(dref); cudaFree(dadd); cudaFree(dy16); cudaFree(dref16);
+    }
+    {   // dyn_conv2 multi-block (block_T = 8 over 3 blocks = 24 rows): bitwise identical to 3 separate 8-row calls
+        const int BT = 8, NB = 3, TB = BT * NB, G = 16, groups = H / G, LD = 4 * groups;
+        auto x = randn((size_t) TB * H), dyn = randn((size_t) TB * LD, 0.3f), base = randn(2 * (size_t) H, 0.5f);
+        auto res = randn((size_t) TB * H);
+        float *dx = up(x), *dd = up(dyn), *db = up(base);
+        float *dadd_all = up(res), *dadd_one = up(res);
+        uint16_t *dy16_all = nullptr, *dy16_one = nullptr;
+        cudaMalloc(&dy16_all, (size_t) TB * H * 2);
+        cudaMalloc(&dy16_one, (size_t) TB * H * 2);
+        basalt::kernels::dyn_conv2_add(dx, dd + 2 * groups, LD, db, dadd_all, TB, H, G, S, BT);
+        basalt::kernels::dyn_conv2_bf16(dx, dd + 2 * groups, LD, db, dy16_all, TB, H, G, S, BT);
+        for (int b = 0; b < NB; ++b) {
+            basalt::kernels::dyn_conv2_add(dx + (size_t) b * BT * H, dd + (size_t) b * BT * LD + 2 * groups, LD, db,
+                                           dadd_one + (size_t) b * BT * H, BT, H, G, S);
+            basalt::kernels::dyn_conv2_bf16(dx + (size_t) b * BT * H, dd + (size_t) b * BT * LD + 2 * groups, LD, db,
+                                            dy16_one + (size_t) b * BT * H, BT, H, G, S);
+        }
+        auto va = down(dadd_all, (size_t) TB * H), vo = down(dadd_one, (size_t) TB * H);
+        auto b16a = down(dy16_all, (size_t) TB * H), b16o = down(dy16_one, (size_t) TB * H);
+        const bool ok_add = std::memcmp(va.data(), vo.data(), va.size() * 4) == 0;
+        const bool ok_bf16 = std::memcmp(b16a.data(), b16o.data(), b16a.size() * 2) == 0;
+        std::printf("dyn_conv2 block_T=8     add:%s bf16:%s\n", ok_add ? "bitwise" : "FAIL", ok_bf16 ? "bitwise" : "FAIL");
+        if (!ok_add || !ok_bf16) ++fails;
+        cudaFree(dadd_all); cudaFree(dadd_one); cudaFree(dy16_all); cudaFree(dy16_one);
     }
     {   // candidate_path against the same walk on the CPU
         const int V = 4096, R = 256, K = 16, P = 7;

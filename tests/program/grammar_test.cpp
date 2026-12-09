@@ -1,5 +1,5 @@
 // tests/program/grammar_test.cpp - GBNF parse, accept/reject, UTF-8 across tokens, clone/rewind, lazy triggers, and
-// the vocabulary mask against a token-by-token check. Ends with a timing line for allows() and fill_mask().
+// the vocabulary mask against a token-by-token check. Ends with a timing line for allows() and fill_bitmask_view().
 #include "tool_form_fixture.hpp"
 #include "basalt/program/grammar/grammar.hpp"
 #include "basalt/program/grammar/schema.hpp"
@@ -229,6 +229,21 @@ static Vocab test_vocab(int32_t& eos) {
     return Vocab(v, {eos});
 }
 
+static std::vector<uint8_t> unpack_bits(const uint32_t* bits, size_t n_vocab) {
+    std::vector<uint8_t> out(n_vocab);
+    for (size_t i = 0; i < n_vocab; ++i) out[i] = (uint8_t) ((bits[i >> 5] >> (unsigned) (i & 31u)) & 1u);
+    if ((n_vocab & 31u) != 0u) {
+        const uint32_t tail_mask = (1u << (unsigned) (n_vocab & 31u)) - 1u;
+        CHECK((bits[n_vocab >> 5] & ~tail_mask) == 0u);
+    }
+    return out;
+}
+
+static void unpack_mask(const GrammarState& s, const Vocab& voc, std::vector<uint8_t>& out, bool use_cache = true) {
+    std::vector<uint32_t> scratch;
+    out = unpack_bits(s.fill_bitmask_view(voc, scratch, use_cache), voc.size());
+}
+
 static void test_mask() {
     auto g = parse(kJson);
     int32_t eos;
@@ -239,11 +254,11 @@ static void test_mask() {
         GrammarState s(g);
         CHECK(s.accept(p));
         std::vector<uint8_t> mask;
-        s.fill_mask(voc, mask);
+        unpack_mask(s, voc, mask);
         std::vector<uint8_t> again;
-        s.fill_mask(voc, again);                  // the second call comes from the cache
+        unpack_mask(s, voc, again);                  // the second call comes from the cache
         CHECK(again == mask);
-        s.fill_mask(voc, again, false);
+        unpack_mask(s, voc, again, false);
         CHECK(again == mask);
         CHECK(mask.size() == voc.size());
         int bad = 0, allowed = 0;
@@ -258,10 +273,10 @@ static void test_mask() {
     }
     GrammarState s(g);
     std::vector<uint8_t> mask;
-    s.fill_mask(voc, mask);
+    unpack_mask(s, voc, mask);
     CHECK(mask['{'] && !mask['['] && !mask['a'] && !mask[(size_t) eos]);
     CHECK(s.accept("{}"));
-    s.fill_mask(voc, mask);
+    unpack_mask(s, voc, mask);
     CHECK(mask[(size_t) eos] && mask[' ']);
 }
 
@@ -298,7 +313,7 @@ static void test_lazy() {
     Vocab voc = test_vocab(eos);
     GrammarState f(g, tr);
     std::vector<uint8_t> mask;
-    f.fill_mask(voc, mask);
+    unpack_mask(f, voc, mask);
     size_t sum = 0;
     for (uint8_t m : mask) sum += m;
     CHECK(sum == voc.size());                     // inactive: nothing is masked
@@ -321,12 +336,12 @@ static void test_token_refs() {
     Vocab voc(v, {eos});
     GrammarState s(g);
     std::vector<uint8_t> mask;
-    s.fill_mask(voc, mask);
+    unpack_mask(s, voc, mask);
     size_t n = 0;
     for (uint8_t m : mask) n += m;
     CHECK(n == 1 && mask[300]);                     // only the opener, though it has no text
     CHECK(!s.accept("<[300]>", 1) && s.accept("", 300));
-    s.fill_mask(voc, mask);
+    unpack_mask(s, voc, mask);
     CHECK(mask[301]);                               // the closer is allowed
     CHECK(mask[0] && mask[256] && mask[302] && !mask[(size_t) eos]);
     // every id: the mask agrees with accept (empty-text ids only count when a reference names them)
@@ -438,24 +453,24 @@ static void test_partial_utf8() {
     Vocab voc(v, {});
     GrammarState s(g);
     std::vector<uint8_t> mask;
-    s.fill_mask(voc, mask);
+    unpack_mask(s, voc, mask);
     CHECK(mask[0xC3] && mask[256] && mask[258] && !mask[0xA9] && !mask[0xE2] && !mask[257] && !mask['a']);
     CHECK(s.accept("\xC3") && !s.accepting());
-    s.fill_mask(voc, mask);
+    unpack_mask(s, voc, mask);
     CHECK(mask[0xA9] && !mask[0xC3] && !mask['a']);
     CHECK(s.accept("\xA9") && s.accept("a") && s.accepting());
     // a class that takes any code point takes any lead byte; a negated class too
     auto any = parse("root ::= . [^a]");
     GrammarState t(any);
-    t.fill_mask(voc, mask);
+    unpack_mask(t, voc, mask);
     CHECK(mask[0xE2] && mask[257] && mask['a'] && !mask[0xA9] && !mask[0xFF]);
     CHECK(t.accept("\xE2\x82") && t.accept("\xAC") && t.accept("\xF0\x9F") && t.accept("\x98\x80") && t.accepting());
     // the same stacks with a character half read give another mask, and the cached one for the whole state is not served
     GrammarState w(any);
-    w.fill_mask(voc, mask);
+    unpack_mask(w, voc, mask);
     CHECK(mask['a'] && mask[0xE2] && !mask[0xA9]);
     CHECK(w.accept("\xE2"));
-    w.fill_mask(voc, mask);
+    unpack_mask(w, voc, mask);
     CHECK(mask[0xA9] && !mask['a'] && !mask[0xE2]);
     // a continuation byte after a finished character, or a bad lead, is refused
     GrammarState u(any);
@@ -465,12 +480,12 @@ static void test_partial_utf8() {
     CHECK(!u.allows("\xED\xA0") && !u.allows("\xED\xBF") && u.allows("\xED\x9F"));
     CHECK(!u.allows("\xF4\x90") && !u.allows("\xF4\xBF") && u.allows("\xF4\x8F"));
     // negated character class excluding a single non-ASCII code point (or a sub-range): lead bytes that still have
-    // valid unexcluded completions must be allowed across token boundaries and in fill_mask()
+    // valid unexcluded completions must be allowed across token boundaries and in fill_bitmask_view()
     auto not_e = parse("root ::= [^\\u00e9]");
     GrammarState ne(not_e);
     CHECK(ne.allows("\xC3\xA0") && !ne.allows("\xC3\xA9"));
     CHECK(ne.allows("\xC3"));
-    ne.fill_mask(voc, mask);
+    unpack_mask(ne, voc, mask);
     CHECK(mask[0xC3] && !mask[256]);
     CHECK(ne.accept("\xC3") && !ne.allows("\xA9") && ne.accept("\xA0") && ne.accepting());
     // negated class excluding C1 controls (0x80..0x9F): lead byte 0xC2 still allows 0xA0..0xBF
@@ -565,23 +580,24 @@ static void bench() {
         int ok = 0;
         for (int i = 0; i < reps; ++i) ok += s.allows(" the") ? 1 : 0;
         double allows_us = (now_us() - t0) / reps;
-        std::vector<uint8_t> mask;
-        s.fill_mask(voc, mask, false);     // first call builds the memo tables
+        std::vector<uint32_t> scratch;
+        (void) s.fill_bitmask_view(voc, scratch, false);     // first call builds the memo tables
         double best = 1e18, cached = 1e18;
         size_t allowed = 0;
+        const uint32_t* bits = nullptr;
         for (int i = 0; i < 5; ++i) {
             double a = now_us();
-            s.fill_mask(voc, mask, false);
+            bits = s.fill_bitmask_view(voc, scratch, false);
             best = (std::min)(best, now_us() - a);
         }
-        s.fill_mask(voc, mask);
+        bits = s.fill_bitmask_view(voc, scratch);
         for (int i = 0; i < 5; ++i) {
             double a = now_us();
-            s.fill_mask(voc, mask);
+            bits = s.fill_bitmask_view(voc, scratch);
             cached = (std::min)(cached, now_us() - a);
         }
-        for (uint8_t m : mask) allowed += m;
-        std::printf("bench grammar: %-40s allows(1 token) %.2f us (%d/%d)  fill_mask(%zu tokens) %.2f ms, repeated position %.3f ms  allowed %zu\n",
+        for (size_t id = 0; id < N; ++id) allowed += (bits[id >> 5] >> (unsigned) (id & 31u)) & 1u;
+        std::printf("bench grammar: %-40s allows(1 token) %.2f us (%d/%d)  fill_bitmask_view(%zu tokens) %.2f ms, repeated position %.3f ms  allowed %zu\n",
                     c.where, allows_us, ok, reps, N, best / 1000.0, cached / 1000.0, allowed);
     }
 }

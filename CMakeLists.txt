@@ -229,6 +229,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_kv_batch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_kv_batch_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_kv_batch_test COMMAND qwen4exp_kv_batch_test)
+  # auto-sized batch window row bounds (full-resident vs partial-resident cards, host only)
+  add_executable(qwen4exp_window_rows_test tests/models/qwen4exp/load/window_rows_test.cpp)
+  target_include_directories(qwen4exp_window_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_window_rows_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_window_rows_test COMMAND qwen4exp_window_rows_test)
   # --ple-io: the RAM auto leaves the n-gram table, its choice, and the given modes (host only)
   add_executable(qwen4exp_ple_io_test tests/models/qwen4exp/load/ple_io_test.cpp)
   target_include_directories(qwen4exp_ple_io_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -706,6 +711,8 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/elementwise.cu
                         src/kernels/cuda/bf16_gemv.cu
                         src/kernels/cuda/native_mmvq.cu
+                        src/kernels/cuda/native_mmvq_wide_q80.cu
+                        src/kernels/cuda/native_mmvq_wide_kquant.cu
                         src/kernels/cuda/q80_screen.cu
                         src/kernels/cuda/native_bf16.cu
                         src/kernels/cuda/dequant_bf16.cu
@@ -729,7 +736,7 @@ if(BASALT_MODEL_QWEN4EXP)
 if(BUILD_TESTING)
   add_executable(qsa_prompt_attn_parity tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp)
   target_include_directories(qsa_prompt_attn_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(qsa_prompt_attn_parity PRIVATE model_qwen4exp_kernels CUDA::cudart)
+  target_link_libraries(qsa_prompt_attn_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill CUDA::cudart)
   basalt_gpu_test(NAME qsa_prompt_attn_parity COMMAND qsa_prompt_attn_parity 32768 2048 1)
   set_tests_properties(qsa_prompt_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
@@ -744,7 +751,10 @@ if(BUILD_TESTING)
 endif()
 endif()
 # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
-set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
+set_source_files_properties(src/kernels/cuda/native_mmvq.cu
+    src/kernels/cuda/native_mmvq_wide_q80.cu
+    src/kernels/cuda/native_mmvq_wide_kquant.cu
+    src/kernels/cuda/native_bf16.cu
     src/kernels/cuda/q80_screen.cu
     src/models/qwen4exp/kernels/native_gr_norm.cu
     src/models/qwen4exp/kernels/native_moe.cu
@@ -1290,6 +1300,12 @@ add_executable(mmvq_multi_parity tests/kernels/mmvq_multi_parity.cpp)
 target_include_directories(mmvq_multi_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mmvq_multi_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME mmvq_multi_parity COMMAND mmvq_multi_parity)
+# native_mmvq wide exact MMA path (ncols > 8) for Q8_0, Q6_K, Q5_K, Q4_K: bitwise vs T single-column calls,
+# position/width invariance, CUDA Graph capture, and L2-cold microbench (--bench)
+add_executable(mmvq_wide_parity tests/kernels/mmvq_wide_parity.cpp)
+target_include_directories(mmvq_wide_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(mmvq_wide_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME mmvq_wide_parity COMMAND mmvq_wide_parity)
 # the draft head screen (q80_screen) against native_mmvq's one-column logits and their argmax, and against a CPU reference
 # (synthetic at the real width, GPU, no model; --bench adds the microbench)
 add_executable(q80_screen_parity tests/kernels/q80_screen_parity.cpp)
@@ -2101,7 +2117,7 @@ if(BUILD_TESTING)
 endif()
 # a decode window's products against FP8 and NVFP4 matrices (the NVFP4 codes convert with sm_120a instructions)
 add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu
-                               src/kernels/cuda/window_gemm_nvfp4.cu)
+                               src/kernels/cuda/window_gemm_nvfp4.cu src/kernels/cuda/q8_mma.cu)
 set_target_properties(window_gemm PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(window_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(window_gemm PUBLIC core ${_gpu_runtime_target})

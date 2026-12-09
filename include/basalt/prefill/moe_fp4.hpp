@@ -100,6 +100,7 @@ void gather_tails(const Product& p, size_t tail_off, float* dst, void* stream);
 /// layer's own output, indexed by absolute row.
 struct Group {
     int n = 0;
+    int64_t n_embd = 2560, n_ff = 640;
     const uint8_t* blob[kMaxExperts] = {};
     const int32_t* bounds_host = nullptr;   ///< n + 1 absolute row bounds, on the host
     const int32_t* bounds_dev = nullptr;    ///< the same bounds on the device

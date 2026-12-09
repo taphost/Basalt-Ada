@@ -45,7 +45,7 @@ public:
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
 
     model::Result set_logit_bias(const float* bias) override;
-    model::Result resample_row(int row, const float* bias, int32_t& token) override;
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     model::Result copy_logits(int row, float* out) override;
 
@@ -71,6 +71,7 @@ public:
 private:
     void* dev_alloc(size_t bytes, std::string& err, const char* tag);
     bool upload_logit_bias(float*& dst_dev, const float* host_bias, std::string& err);
+    bool upload_allow_mask(uint32_t*& dst_dev, const uint32_t* host_mask, std::string& err);
     void reset_if_pos0(int64_t pos);
     bool ensure_kv(int64_t cells, std::string& err);
     bool ensure_prefill_ws(int64_t chunk_len, std::string& err);
@@ -187,6 +188,7 @@ private:
     float* logits_ = nullptr;         // [max_win_, n_vocab]
     float* logit_bias_dev_ = nullptr; // [n_vocab] device buffer for set_logit_bias
     float* mask_bias_dev_ = nullptr;  // [n_vocab] device buffer for resample_row
+    uint32_t* allow_mask_dev_ = nullptr; // [(n_vocab + 31) / 32] device bitmask for resample_row
     bool logit_bias_on_ = false;
     kernels::SamplerParams last_sampling_{};
     int last_history_len_ = 0;

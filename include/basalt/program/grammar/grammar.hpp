@@ -160,10 +160,13 @@ public:
     /// True when every live parse stack requires the same <[id]> token next (active, not accepting, not mid-codepoint).
     bool forced_token(int32_t& token_id) const;
 
-    /// out[id] = 1 for each vocabulary entry the grammar allows next, else 0; end tokens follow accepting(). Inactive:
-    /// all ones. The mask of a recent stack set is kept (shared by the clones), so a repeated position is a copy;
-    ///  false always walks the vocabulary.
-    void fill_mask(const Vocab& vocab, std::vector<uint8_t>& out, bool use_cache = true) const;
+    static constexpr size_t bitmask_words(size_t n_vocab) { return (n_vocab + 31u) / 32u; }
+
+    /// Bit (id & 31) of word (id >> 5) is 1 iff the grammar allows vocabulary entry `id` next (padding bits in the
+    /// final word above `vocab.size()` are 0); end tokens follow accepting(). Inactive: all vocab entries allowed.
+    /// Returns a pointer valid until the next GrammarState::fill_bitmask_view() call on this grammar or any clone;
+    /// cache hits return the cached mask without copying into `scratch`.
+    const uint32_t* fill_bitmask_view(const Vocab& vocab, std::vector<uint32_t>& scratch, bool use_cache = true) const;
 
     /// A copy to rewind to: the arena of interned stacks is shared, so this is cheap.
     GrammarState clone() const { return *this; }
@@ -184,7 +187,7 @@ private:
     bool advance(int32_t& set_id, Utf8& u, std::string_view bytes, int32_t token_id) const;
     int32_t root_set() const;
     bool fire(size_t from, bool by_token, int32_t token_id, std::string_view bytes);
-    void walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std::vector<uint8_t>& out) const;
+    void walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std::vector<uint32_t>& out) const;
 
     std::shared_ptr<const Grammar> g_;
     std::shared_ptr<Arena> arena_;

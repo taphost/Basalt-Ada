@@ -119,7 +119,7 @@ void carve(Carve& c, Bufs& b, const Geometry& g, int chunk, bool has_tap = false
     b.a4x = b.xq ? (uint8_t*) b.xq + ((a4h + 255) & ~(size_t) 255) : nullptr;
 #else
     // On Ada (sm_89), NVFP4 reads FP16 tokens from b.a4x inside xq and H directly from b.h (a4h unused).
-    const size_t a4x = fp4::token_bytes((int64_t) R, 2 * (int64_t) E);
+    const size_t a4x = fp4::token_bytes((int64_t) R, (int64_t) E);
     if (a4x > mmq::q8_bytes((int64_t) P, (int64_t) E)) throw std::logic_error("inkling2 prompt: the FP4 planes outgrow xq");
     b.a4h = nullptr;
     b.a4x = b.xq;

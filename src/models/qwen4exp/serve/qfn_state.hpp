@@ -170,7 +170,7 @@ public:
     basalt::model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
     basalt::model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     basalt::model::Result copy_logits(int row, float* out) override;
-    basalt::model::Result resample_row(int row, const float* bias, int32_t& token) override;
+    basalt::model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     /// A new request in the slot: its drafter's length rule and draft share start over.
     void reset();
 
@@ -204,6 +204,9 @@ private:
     int32_t dr_[basalt::spec::DraftPolicy::kMaxT] = {};
     float dp_[basalt::spec::DraftPolicy::kMaxT] = {};
     int n_dr_ = 0;
+    int df2_drawn_n_ = 0;
+    int64_t df2_drawn_pos_ = -1;
+    int32_t df2_drawn_anchor_ = -1;
 };
 
 // Flash-Next's serving state over the shared one.

@@ -1017,7 +1017,7 @@ int run_length(const Group& g, int i0, int64_t row_cap) {
 }
 
 void run_experts(const Group& g, int i0, int n, void* stream) {
-    constexpr int kN = 2560, kFF = 640;
+    const int64_t kN = g.n_embd, kFF = g.n_ff;
     const int32_t* bh = g.bounds_host + i0;
     const int64_t r0 = bh[0], nr = bh[n] - r0;
     int64_t maxr = 0;
@@ -1163,6 +1163,7 @@ __global__ void f32_to_f16_rows_kernel(const float* __restrict__ x, const int32_
 }
 
 struct AdaGemmArgs {
+    const uint8_t* blob[kMaxExperts];
     const uint8_t* base;
     const unsigned long long* blobs;
     size_t stride, w_off, tail_off;
@@ -1211,8 +1212,22 @@ __device__ __forceinline__ float ada_swiglu_cap(float g, float u, float4 s, floa
     return __fmul_rn(__fmul_rn(cg * tg, sig), cu * tu) * s.z;
 }
 __device__ __forceinline__ float ada_swiglu_plain(float g, float u, float4 s) {
-    const float g1 = g * s.x, u1 = u * s.y;
-    return __fmul_rn(__fmul_rn(g1, ada_fast_sigmoid(g1)), u1) * s.z;
+    float g1, u1, t, e, d, rc, q, p, h;
+    asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(g1) : "f"(g), "f"(s.x));
+    asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(u1) : "f"(u), "f"(s.y));
+    asm("mul.rn.ftz.f32 %0, %1, 0fBFB8AA3B;" : "=f"(t) : "f"(g1));
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(t));
+    asm("add.rn.ftz.f32 %0, %1, 0f3F800000;" : "=f"(d) : "f"(e));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rc) : "f"(d));
+    asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(q) : "f"(g1), "f"(rc));
+    asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(p) : "f"(u1), "f"(q));
+    asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(h) : "f"(s.z), "f"(p));
+    return h;
+}
+
+__global__ void ada_tails_kernel(AdaGemmArgs a, size_t tail_off, int n, float* dst) {
+    const int j = threadIdx.x;
+    if (j < n) *(float4*) (dst + 4 * j) = *(const float4*) (a.blob[j] + tail_off);
 }
 
 template <bool GATHER, bool SWIGLU>
@@ -1242,20 +1257,30 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kAdaBT];
 
-    const int y = blockIdx.y;
-    if (y >= a.blk_off[a.n]) return;
-    int lo = 0, hi = a.n;
-    while (hi - lo > 1) {
-        const int mid = (lo + hi) >> 1;
-        if (a.blk_off[mid] <= y) lo = mid; else hi = mid;
+    int j, tp;
+    if (a.blk_off) {
+        const int y = blockIdx.y;
+        if (y >= a.blk_off[a.n]) return;
+        int lo = 0, hi = a.n;
+        while (hi - lo > 1) {
+            const int mid = (lo + hi) >> 1;
+            if (a.blk_off[mid] <= y) lo = mid; else hi = mid;
+        }
+        j = lo;
+        tp = y - a.blk_off[lo];
+    } else {
+        j = blockIdx.z;
+        tp = blockIdx.y;
     }
-    const int j = lo, tp = y - a.blk_off[lo], rb = blockIdx.x;
+    const int rb = blockIdx.x;
     const int cnt = a.bounds[j + 1] - a.bounds[j], first = tp * kAdaBT;
     if (first >= cnt) return;
     const int ntiles = first + kTileTokens < cnt ? 2 : 1;
     const int nkt = a.w_cols / kAdaBK;
     const size_t row_bytes = (size_t) nkt * kAdaBBlockBytes;
-    const uint8_t* blob = a.blobs ? (const uint8_t*) a.blobs[j] : a.base + (size_t) j * a.stride;
+    const uint8_t* blob = a.blobs ? (const uint8_t*) a.blobs[j]
+                        : a.base  ? a.base + (size_t) j * a.stride
+                                  : a.blob[j];
     const uint8_t* w_src = blob + a.w_off;
     const int brow0 = a.bounds[j] + first;
 
@@ -1401,9 +1426,9 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
 
 }  // namespace
 
-size_t a4_bytes(int64_t rows, int64_t cols, int) { return (size_t) rows * (size_t) cols; }
+size_t a4_bytes(int64_t rows, int64_t cols, int) { return (size_t) rows * (size_t) cols * sizeof(uint16_t); }
 size_t scale_count(int64_t rows, int experts) { return (size_t) ((rows + kTileTokens - 1) / kTileTokens + experts) * kTileTokens; }
-size_t token_bytes(int64_t tokens, int64_t cols) { return (size_t) tokens * (size_t) cols; }
+size_t token_bytes(int64_t tokens, int64_t cols) { return (size_t) tokens * (size_t) cols * sizeof(uint16_t); }
 
 void plan(const int32_t* bounds, int n, int32_t* tile_off, void* stream) {
     if (n <= 0) return;
@@ -1451,20 +1476,33 @@ void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, v
         x, nullptr, tokens, (int) cols, ld, static_cast<uint16_t*>(a4));
     ck(cudaGetLastError(), "quantize tokens");
 }
-void gather_tails(const Product&, size_t, float*, void*) {
-    basalt::log::error("basalt", "prefill fp4: gather_tails requires sm_100+ (Blackwell)");
-    std::exit(1);
-}
-void run(const Product& p, void* stream) {
-    if (!p.base && !p.blobs) {
-        basalt::log::error("basalt", "prefill fp4: Ada path expects base/blobs");
+void gather_tails(const Product& p, size_t tail_off, float* dst, void* stream) {
+    if (p.n <= 0) return;
+    if (p.n > kMaxExperts) {
+        basalt::log::error("basalt", "prefill fp4: gather_tails supports 1..%d experts (got %d)", kMaxExperts, p.n);
         std::exit(1);
     }
-    if (p.n <= 0 || p.blocks <= 0) return;
-    if (p.w_rows % kAdaBR != 0 || p.w_cols % kAdaBK != 0 || p.n > 1024 || (p.ids != nullptr) != p.swiglu || !p.blk_off) {
-        basalt::log::error("basalt", "prefill fp4: bad Ada shape [%lld x %lld] n=%d",
-                           (long long) p.w_rows, (long long) p.w_cols, p.n);
-        std::exit(1);
+    AdaGemmArgs a{};
+    for (int j = 0; j < p.n; ++j) a.blob[j] = p.blob[j];
+    ada_tails_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(a, tail_off, p.n, dst);
+    ck(cudaGetLastError(), "tails");
+}
+void run(const Product& p, void* stream) {
+    const bool flat = p.base != nullptr || p.blobs != nullptr;
+    if (flat) {
+        if (p.n <= 0 || p.blocks <= 0) return;
+        if (p.w_rows % kAdaBR != 0 || p.w_cols % kAdaBK != 0 || p.n > 1024 || (p.ids != nullptr) != p.swiglu || !p.blk_off) {
+            basalt::log::error("basalt", "prefill fp4: bad Ada shape [%lld x %lld] n=%d",
+                               (long long) p.w_rows, (long long) p.w_cols, p.n);
+            std::exit(1);
+        }
+    } else {
+        if (p.n <= 0 || p.max_rows <= 0) return;
+        if (p.w_rows % kAdaBR != 0 || p.w_cols % kAdaBK != 0 || p.n > kMaxExperts || (p.ids != nullptr) != p.swiglu) {
+            basalt::log::error("basalt", "prefill fp4: bad Ada blob shape [%lld x %lld] n=%d",
+                               (long long) p.w_rows, (long long) p.w_cols, p.n);
+            std::exit(1);
+        }
     }
     static std::atomic<bool> raised[64];
     int dev = 0;
@@ -1480,6 +1518,9 @@ void run(const Product& p, void* stream) {
         raised[dev].store(true, std::memory_order_release);
     }
     AdaGemmArgs a{};
+    if (!flat) {
+        for (int j = 0; j < p.n; ++j) a.blob[j] = p.blob[j];
+    }
     a.base = p.base;
     a.blobs = p.blobs;
     a.stride = p.stride;
@@ -1487,7 +1528,7 @@ void run(const Product& p, void* stream) {
     a.tail_off = p.tail_off;
     a.a16 = static_cast<const uint16_t*>(p.a4);
     a.bounds = p.bounds;
-    a.blk_off = p.blk_off;
+    a.blk_off = flat ? p.blk_off : nullptr;
     a.ids = p.ids;
     a.dst_ids = p.dst_ids;
     a.dst = p.dst;
@@ -1499,7 +1540,9 @@ void run(const Product& p, void* stream) {
     a.cg = p.gate_softcap;
     a.cu = p.up_softcap;
     a.gelu = p.gelu;
-    const dim3 grid((unsigned) (p.w_rows / kAdaBR), (unsigned) p.blocks);
+    const dim3 grid = flat ? dim3((unsigned) (p.w_rows / kAdaBR), (unsigned) p.blocks)
+                           : dim3((unsigned) (p.w_rows / kAdaBR), (unsigned) ((p.max_rows + kAdaBT - 1) / kAdaBT),
+                                  (unsigned) p.n);
     cudaStream_t s = (cudaStream_t) stream;
     if (p.ids && p.swiglu)       ada_gemm_kernel<true, true><<<grid, kAdaThreads, kAdaSmem, s>>>(a);
     else if (!p.ids && p.swiglu) ada_gemm_kernel<false, true><<<grid, kAdaThreads, kAdaSmem, s>>>(a);
@@ -1507,9 +1550,46 @@ void run(const Product& p, void* stream) {
     else                         ada_gemm_kernel<false, false><<<grid, kAdaThreads, kAdaSmem, s>>>(a);
     ck(cudaGetLastError(), "ada gemm");
 }
-int run_length(const Group&, int, int64_t) { return 0; }
-void run_experts(const Group&, int, int, void*) {}
-int run_group(const Group&, int64_t, void*) { return 0; }
+int run_length(const Group& g, int i0, int64_t row_cap) {
+    int n = 1;
+    int64_t rows = g.bounds_host[i0 + 1] - g.bounds_host[i0];
+    while (i0 + n < g.n && rows + (g.bounds_host[i0 + n + 1] - g.bounds_host[i0 + n]) <= row_cap) {
+        rows += g.bounds_host[i0 + n + 1] - g.bounds_host[i0 + n];
+        ++n;
+    }
+    return n;
+}
+void run_experts(const Group& g, int i0, int n, void* stream) {
+    const int64_t kN = g.n_embd, kFF = g.n_ff;
+    const int32_t* bh = g.bounds_host + i0;
+    const int64_t r0 = bh[0];
+    int64_t maxr = 0;
+    for (int i = 0; i < n; ++i) maxr = std::max<int64_t>(maxr, bh[i + 1] - bh[i]);
+    Product gu;
+    for (int i = 0; i < n; ++i) gu.blob[i] = g.blob[i0 + i];
+    gu.w_off = 0; gu.w_rows = 2 * kFF; gu.w_cols = kN; gu.n = n;
+    gu.a4 = g.a4x; gu.gs = g.gsx; gu.ids = g.ids; gu.tokens = g.tokens; gu.bounds = g.bounds_dev + i0;
+    gu.swiglu = true; gu.tail_off = g.tail_off;
+    gu.dst_f16 = static_cast<uint16_t*>(g.a4h) - r0 * kFF; gu.ld_dst = kFF; gu.max_rows = maxr;
+    run(gu, stream);
+    rebase(g.bounds_dev + i0, n, g.rel, stream);
+    Product dn;
+    for (int i = 0; i < n; ++i) dn.blob[i] = gu.blob[i];
+    dn.w_off = g.down_off; dn.w_rows = kN; dn.w_cols = kFF; dn.n = n;
+    dn.a4 = g.a4h; dn.gs = g.gsh; dn.bounds = g.rel;
+    dn.dst = g.dm + r0 * kN; dn.ld_dst = kN; dn.max_rows = maxr;
+    run(dn, stream);
+}
+int run_group(const Group& g, int64_t row_cap, void* stream) {
+    int runs = 0;
+    for (int i0 = 0; i0 < g.n;) {
+        const int n = run_length(g, i0, row_cap);
+        run_experts(g, i0, n, stream);
+        i0 += n;
+        ++runs;
+    }
+    return runs;
+}
 
 #else  // BASALT_CUDA_CC < 89
 }  // namespace

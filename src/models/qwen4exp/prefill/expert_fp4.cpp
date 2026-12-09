@@ -15,6 +15,8 @@ void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     // layer's Dm and row -> token table the absolute ones
     fp4::Group fg;
     fg.n = fp4_n;
+    fg.n_embd = N;
+    fg.n_ff = FF;
     for (int i = 0; i < fp4_n; ++i) fg.blob[i] = fp4_blob[i];
     fg.bounds_host = m.bounds_host.data() + fp4_j0;
     fg.bounds_dev = m.bounds_dev + fp4_j0;

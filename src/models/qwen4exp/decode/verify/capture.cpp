@@ -28,6 +28,7 @@ void Verifier::refresh_ar() {
 }
 
 bool Verifier::capture(int T, std::string& err) {
+    if (T < 1 || T > solo_max_t()) { err = "verify: solo window size out of range"; return false; }
     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
     bool& stale_t = ar_off_ ? stale_nr_[T] : stale_[T];
     if (exec_t != nullptr && !stale_t) return true;

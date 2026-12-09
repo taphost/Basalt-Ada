@@ -10,8 +10,14 @@ namespace {
 // a Q5_K or Q8_0 draft head keeps context rows after its base rows; a Q6_K or Q8_0 head reads the main head's rows
 // through its map instead of a copy; the leading rows of these three are screened through a 2-bit copy
 bool draft_ctx_rows(int head_type) { return head_type == 13 || head_type == GGML_Q8_0; }
-bool draft_rows_mapped(int head_type) { return head_type == 14 || head_type == GGML_Q8_0; }
-bool draft_proxy(int head_type) { return head_type == 13 || head_type == 14 || head_type == GGML_Q8_0; }
+// The mapped-read and 2-bit-proxy kernels for a Q8_0 head are built for the 2560-wide row (q80_proxy.cu); at any
+// other width the subset is gathered into a copy and read generically, as the Q5_K head is.
+bool draft_rows_mapped(int head_type, int n_in) {
+    return head_type == 14 || (head_type == GGML_Q8_0 && n_in == 2560);
+}
+bool draft_proxy(int head_type, int n_in) {
+    return head_type == 13 || head_type == 14 || (head_type == GGML_Q8_0 && n_in == 2560);
+}
 }  // namespace
 
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int head_type, int64_t n_vocab) const {
@@ -22,7 +28,8 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int head_type, int64_t 
             if (size >= 4 && size % 4 == 0) {
                 const uint64_t xr = (uint64_t) kDraftCtxRows;
                 // a Q6_K head reads the main head's rows; others copy them
-                if (!draft_rows_mapped(head_type)) bytes += (uint64_t) (size / 4 + xr) * head_row_bytes;
+                const int head_in = head_type == GGML_Q8_0 ? (int) (head_row_bytes / 34 * 32) : 0;
+                if (!draft_rows_mapped(head_type, head_in)) bytes += (uint64_t) (size / 4 + xr) * head_row_bytes;
                 bytes += (uint64_t) size + xr * 8;
                 std::vector<uint8_t> raw;   // the 2-bit copy of the leading rows (the base rows and the context rows)
                 if (read_file(draft_vocab_, raw) && raw.size() == (size_t) size) {
@@ -113,7 +120,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             std::copy(ids + n_base, ids + n_raw, map.begin() + n_base + n_xcap_);
             n_dvocab_ = n_raw + n_xcap_;
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
-            const bool mapped = draft_rows_mapped(head->type());
+            const bool mapped = draft_rows_mapped(head->type(), head->n_in());
             if (cudaMalloc((void**) &dvocab_, map.size() * 4) != cudaSuccess ||
                 (!mapped && cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * row_bytes)) != cudaSuccess) ||
                 (n_xcap_ > 0 && cudaMalloc((void**) &dxids_, (size_t) n_xcap_ * 4) != cudaSuccess)) {
@@ -121,7 +128,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 // the map, the copy unless mapped, the context rows' ids and the leading rows' 2-bit copy
                 uint64_t need = map.size() * 4 + (uint64_t) n_xcap_ * 4;
                 if (!mapped) need += (uint64_t) (n_dvocab_ * row_bytes);
-                if (draft_proxy(head->type()))
+                if (draft_proxy(head->type(), head->n_in()))
                     need += basalt::kernels::q5k_proxy_bytes(n_base + n_xcap_) +
                             basalt::kernels::q5k_proxy_scratch_bytes(n_base + n_xcap_);
                 draft_head_hint(n_dvocab_, need);
@@ -148,7 +155,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             }
             if (exp_flag("spec_log", 0) != 0) diag_map_ = map;
             n_tier1_ = n_base + n_xcap_;
-            if (draft_proxy(head->type())) {   // the 2-bit copy of the leading rows: a fraction of the bytes
+            if (draft_proxy(head->type(), head->n_in())) {   // the 2-bit copy of the leading rows: a fraction of the bytes
                 const size_t pb = basalt::kernels::q5k_proxy_bytes(n_tier1_);
                 const size_t sb = basalt::kernels::q5k_proxy_scratch_bytes(n_tier1_);
                 if (cudaMalloc((void**) &proxy_, pb) == cudaSuccess && cudaMalloc(&proxy_scratch_, sb) == cudaSuccess) {

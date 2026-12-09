@@ -183,6 +183,29 @@ int main(int argc, char** argv) {
         std::printf("%-34s mode %d cap %5d nq %d: %s (attn %zu / gated %zu of %zu differ, max |d| %.3g)\n", label, mode, cap,
                     n_q, bad || gbad ? "FAIL" : "bitwise", bad, gbad, n, maxd);
         if (mode == 5) {
+            // rotated Q4_0 merge: rotate_out=true un-turns each head before gating and writing q8_1, bitwise equal to
+            // qsa_decode_attn_batch -> fwht256_inplace_cuda -> native_qsa_gate_apply -> native_quantize_q8_1
+            float* out_rot = dalloc<float>(n);
+            ck(cudaMemcpy(out_rot, out_ref, n * sizeof(float), cudaMemcpyDeviceToDevice), "copy rot");
+            k::fwht256_inplace_cuda(out_rot, (int64_t) n_q * NH, st);
+            k::native_qsa_gate_apply(out_rot, qfull, gated_ref, NH * n_q, D, st);
+            k::native_quantize_q8_1(gated_ref, xq_ref, NH * D, (int) n_q, st);
+            k::qsa_dec_attn(q, a, ids, steps, cap, s, scr_new, out_fm, n_q, st, qfull, gated_fm, xq_fm, nullptr, true);
+            ck(cudaStreamSynchronize(st), "rot merge sync");
+            const size_t nb = k::native_q8_1_bytes(NH * D, (int) n_q);
+            const auto rr = down(out_rot, n), rx = down(out_fm, n), rgr = down(gated_ref, n), rgx = down(gated_fm, n);
+            const auto rq0 = down(xq_ref, nb), rq1 = down(xq_fm, nb);
+            size_t rb0 = 0, rb1 = 0, rb2 = 0;
+            for (size_t i = 0; i < n; ++i) {
+                rb0 += std::memcmp(&rr[i], &rx[i], 4) != 0;
+                rb1 += std::memcmp(&rgr[i], &rgx[i], 4) != 0;
+            }
+            for (size_t i = 0; i < nb; ++i) rb2 += rq0[i] != rq1[i];
+            if (rb0 || rb1 || rb2) ++g_fail;
+            std::printf("%-34s rot_merge + q8_1: %s (attn %zu / gated %zu / q8_1 bytes %zu differ)\n", label,
+                        rb0 || rb1 || rb2 ? "FAIL" : "bitwise", rb0, rb1, rb2);
+            cudaFree(out_rot);
+
             const auto hq = down(q, n);
             double max_ref = 0.0, max_error = 0.0, rel_l2 = 0.0, ref_l2 = 0.0;
             size_t batch_diff = 0;

@@ -28,21 +28,6 @@ bool Verifier::WindowRecorder::head() {
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         if (fuse_head_gr) {
-            FusedGrArgs fa[kFusedGrMaxT];
-            for (int t = 0; t < T; ++t) {
-                FusedGrArgs& a = fa[t];
-                a.R = Rt(t); a.R_out = Rt(t); a.apply = true;
-                a.bo_prev = v_.bo_ + t * N; a.inj_prev = v_.inj2_ + t * HC;
-                a.w_norm = (const float*) hn->data;
-                a.w_down = (const uint16_t*) hd->data;
-                a.w_up = (const uint16_t*) hu->data;
-                a.w_inject = nullptr;
-                a.eps = EPS;
-                a.lo = v_.lo_ + t * g.hc_lr;
-                a.rs = v_.rs_ + t * HC;
-                a.inject_out = v_.head_inj_;
-                a.mixed = v_.head_mixed_ + t * N;
-            }
             if (dec_hc) {
                 HcFusedArgs h;
                 h.n_embd = (int) N;
@@ -51,7 +36,26 @@ bool Verifier::WindowRecorder::head() {
                 h.eps = EPS; h.lo = v_.lo_; h.rs = v_.rs_; h.mixed = v_.head_mixed_; h.xn = v_.xn_;
                 hc_fused_read(h, cs);
             } else {
-                fused_gr_read_multi(fa, T, v_.xn_, cs);
+                for (int t0 = 0; t0 < T; t0 += kFusedGrMaxT) {
+                    const int chunk = std::min(kFusedGrMaxT, T - t0);
+                    FusedGrArgs fa[kFusedGrMaxT];
+                    for (int i = 0; i < chunk; ++i) {
+                        const int t = t0 + i;
+                        FusedGrArgs& a = fa[i];
+                        a.R = Rt(t); a.R_out = Rt(t); a.apply = true;
+                        a.bo_prev = v_.bo_ + t * N; a.inj_prev = v_.inj2_ + t * HC;
+                        a.w_norm = (const float*) hn->data;
+                        a.w_down = (const uint16_t*) hd->data;
+                        a.w_up = (const uint16_t*) hu->data;
+                        a.w_inject = nullptr;
+                        a.eps = EPS;
+                        a.lo = v_.lo_ + t * g.hc_lr;
+                        a.rs = v_.rs_ + t * HC;
+                        a.inject_out = v_.head_inj_;
+                        a.mixed = v_.head_mixed_ + t * N;
+                    }
+                    fused_gr_read_multi(fa, chunk, v_.xn_, cs);
+                }
             }
         } else {
             for (int t = 0; t < T; ++t) {
@@ -119,11 +123,11 @@ bool Verifier::WindowRecorder::head() {
                 else if (v_.head_->type() == 14 && v_.vhead_scratch_ != nullptr && q6k_vhead_supported((int) N, (int) v_.n_vocab_, T))
                     q6k_vhead(v_.head_->vproxy(), v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                               v_.vhead_scratch_, cs, v_.batch_rec_ ? nullptr : v_.head_from_d_);
-                else if (v_.head_->type() == 14 && q6k_head_supported((int) N, T))
+                else if (v_.head_->type() == 14 && q6k_head_supported((int) N, T) && T <= kVerifySegMaxT)
                     q6k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
                 // the exact list's rows, the rest bounded; a batch window's list length is 0, so with the two-stage
                 // split too every row is scored here on CUDA0
-                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr)
+                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr && T <= kVerifySegMaxT)
                     q80p_vhead(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                                v_.head_keep_d_, v_.vhead_scratch_, cs);
                 else if (v_.head_->planes())

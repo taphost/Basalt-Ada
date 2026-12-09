@@ -174,6 +174,31 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
         std::copy(r.tokens, r.tokens + r.n_tokens, tok + R);
         R += r.n_tokens;
         if (r.history != nullptr) pen_h = std::max(pen_h, r.history_len);
+        if (dflash2_on) {
+            basalt::kernels::SamplerParams sp = slot_sampling[(size_t) s.b_];
+            sp.n_drawn = 0;
+            sp.drafts = nullptr;
+            sp.q_ids = nullptr;
+            sp.q_p = nullptr;
+            sp.q_n = 0;
+            const int drawn_n = s.df2_drawn_n_;
+            s.df2_drawn_n_ = 0;   // single-use: never pair an older proposal with a later window
+            if (!sp.greedy && sp.temperature > 0.0f && sp.draw_drafts && r.drawn_drafts && r.n_tokens > 1 &&
+                drawn_n >= r.n_tokens - 1 && s.df2_drawn_pos_ == r.pos && s.df2_drawn_anchor_ == r.tokens[0]) {
+                bool match = true;
+                for (int j = 0; j < r.n_tokens - 1; ++j) {
+                    if (r.tokens[j + 1] != s.dr_[j]) { match = false; break; }
+                }
+                if (match) {
+                    sp.n_drawn = r.n_tokens - 1;
+                    sp.drafts = dflash2.last_ids_dev(s.b_);
+                    sp.q_ids = dflash2.last_q_ids_dev(s.b_);
+                    sp.q_p = dflash2.last_q_p_dev(s.b_);
+                    sp.q_n = dflash2.selector_top_k();
+                }
+            }
+            ver.set_slot_sampling(s.b_, sp);
+        }
     }
     // the penalty histories, one row of pen_h per window row: a segment's rows as its window gave them, -1 in front (the
     // sampler reads only a row's last penalty_last_n); a window without penalties hands the sampler no buffer
@@ -217,7 +242,11 @@ bool QfnRuntime::commit_settle(std::string& e) {
     if (!commit_open) return true;
     commit_open = false;
     const Clock::time_point c0 = Clock::now();
-    const bool ok = ver.commit_slots_end(e);
+    bool ok = ver.commit_slots_end(e);
+    if (ok && dflash2_on && cudaStreamSynchronize(main_stream) != cudaSuccess) {
+        e = "dflash2: batch commit sync failed";
+        ok = false;
+    }
     bt_commit += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
     return ok;
 }
@@ -229,10 +258,16 @@ int QfnRuntime::init_batch() {
     for (int b = 0; b < (int) bs.size(); ++b) slot_ss.push_back(std::make_unique<QfnSlotSession>(*this, b));
     kv_wait.assign(bs.size(), 0);
     commit_open = false;
-    // the real MTP drafts in the batch windows (a draft K/V per slot); the scripted test drive keeps its own
-    batch_spec = mtp_on && mtp.main_store() > 0 && o.batch > 0;
+    // the real MTP or DFlash 2 drafts in the batch windows (a draft K/V per slot); the scripted test drive keeps its own
+    batch_spec = ((mtp_on && mtp.main_store() > 0) || (dflash2_on && dflash2.main_store() > 0)) && o.batch > 0;
     S_all = S;
-    bpolicy.emplace(S, 0.03, false);   // the lookup-or-MTP choice, costs per row
+    if (dflash2_on) {
+        const double total_e = std::max(1.0, (double) g.n_layers * (double) g.n_expert);
+        const double off_card = std::clamp(1.0 - (double) xcache.slots() / total_e, 0.0, 1.0);
+        bpolicy.emplace(S, 0.03, true, off_card);
+    } else {
+        bpolicy.emplace(S, 0.03, false);   // the lookup-or-MTP choice, costs per row
+    }
     bt_draft = 0;
     bt_slotwin = 0;
     bt_dr_off = 0;

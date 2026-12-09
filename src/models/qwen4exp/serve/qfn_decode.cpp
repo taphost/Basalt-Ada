@@ -46,6 +46,10 @@ void QfnRequest::seed_tiers() {
 void QfnRequest::decode_state_begin() {
     drafts = std::vector<int32_t>((size_t) std::max(runtime_.S, basalt::core::kMtpChainMax), 0);
     dprob = std::vector<float>((size_t) std::max(runtime_.S, basalt::core::kMtpChainMax), 0.0f);
+    df2_drawn_pos_ = -1;
+    df2_drawn_anchor_ = -1;
+    df2_drawn_n_ = 0;
+    df2_early_committed = false;
     sbuf = std::vector<int32_t>((size_t) runtime_.S, 0);
     if (runtime_.o.suffix_draft > 0 && (!in_slot || solo_req))
         runtime_.sfx->sync(ids32.data(), ids32.size());
@@ -284,11 +288,47 @@ inline bool QfnRequest::run_window(int T, int e0, int& TB) {
         };
         user_c = cv == &runtime_.ver ? runtime_.win_pool_user : (void*) &runtime_.split_drive_b;
         user_o = cv == &runtime_.ver ? (void*) &runtime_.split_drive_b : runtime_.win_pool_user;
+        const int drawn_n = df2_drawn_n_;
+        df2_drawn_n_ = 0;   // single-use: never pair an older proposal with a later window
+        if (runtime_.dflash2_on && !req_sp.greedy && req_temperature > 0.0f) {
+            basalt::kernels::SamplerParams sp = req_sp;
+            sp.n_drawn = 0;
+            sp.drafts = nullptr;
+            sp.q_ids = nullptr;
+            sp.q_p = nullptr;
+            sp.q_n = 0;
+            if (!held.on && !try_pair && !relax_on && e0 == 0 && ppl == nullptr && T > 1 &&
+                drawn_n > 0 && sp.draw_drafts &&
+                df2_drawn_pos_ == p && df2_drawn_anchor_ == window[0] && T - 1 <= drawn_n) {
+                bool match = true;
+                for (int j = 0; j < T - 1; ++j) {
+                    if (window[(size_t) j + 1] != drafts[(size_t) j]) { match = false; break; }
+                }
+                if (match) {
+                    sp.n_drawn = T - 1;
+                    sp.drafts = runtime_.dflash2.last_ids_dev();
+                    sp.q_ids = runtime_.dflash2.last_q_ids_dev();
+                    sp.q_p = runtime_.dflash2.last_q_p_dev();
+                    sp.q_n = runtime_.dflash2.selector_top_k();
+                }
+            }
+            cv->set_sampling(sp);
+        }
         // the prompt rows the first window folds in send no pick: the head scores them only roughly (exact logits
         // are kept where something reads them: a scored chunk, the logit-hash diagnostic, and a sampled window's
         // kept lists, which the drafter notes as candidates)
         if (first_window && e0 > 0 && ppl == nullptr && !runtime_.logit_hash && req_temperature <= 0.0f)
             cv->set_head_from(e0);
+        df2_early_committed = false;
+        const bool df2_early_ok = runtime_.dflash2_on && !held.on && !try_pair &&
+                                  cv->df_taps_event() != nullptr && T > 0 && T <= runtime_.dflash2.max_verify_S();
+        if (df2_early_ok) {
+            cv->set_taps_hook([this, T]() {
+                if (runtime_.dflash2.commit_after(cv->df_taps_event(), T, p, cv->stream(), runtime_.err)) {
+                    df2_early_committed = true;
+                }
+            });
+        }
         const bool ran_ok = held.on ? true
             : try_pair ? cv->run_pair(*ov, T, window.data(), p, guess, win_b.data(), TB, runtime_.win_pool_fn, user_c, user_o,
                                       outv.data(), runtime_.err)
@@ -445,15 +485,34 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             for (int i = 0; i < TB; ++i) held.win[(size_t) i] = win_b[(size_t) i];
             std::swap(cv, ov);
         } else if (will_draft && runtime_.dflash2_on) {
+            df2_drawn_n_ = 0;
+            const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
+            const bool draw_on = draw_scale > 0.0f && req_sp.draw_drafts && !req_sp.greedy && req_temperature > 0.0f && !relax_on;
+            const float draw_temp = draw_on ? req_temperature * draw_scale : 0.0f;
+            const int n_dr = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
             // Launch DFlash2 KV commit + 5-layer block draft onto GPU first, then overlap CPU commit/emit/adapt.
-            drafted = runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err) &&
-                      runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, runtime_.S_mtp - 1,
-                                                    runtime_.main_stream, runtime_.err,
-                                                    req_temperature, req_sp.seed);
+            const bool early = df2_early_committed;
+            if (early) {
+                runtime_.dflash2.note_commit_kept(a + 1, p);
+                df2_early_committed = false;
+                drafted = runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, n_dr,
+                                                        runtime_.main_stream, runtime_.err,
+                                                        draw_temp, req_sp.seed);
+            } else {
+                drafted = runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err) &&
+                          runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, n_dr,
+                                                        runtime_.main_stream, runtime_.err,
+                                                        draw_temp, req_sp.seed);
+            }
             after_launch();
             if (drafted) {
-                drafted = runtime_.dflash2.draft_wait(runtime_.S_mtp - 1, drafts.data(), dprob.data(),
+                drafted = runtime_.dflash2.draft_wait(n_dr, drafts.data(), dprob.data(),
                                                       runtime_.main_stream, runtime_.err);
+            }
+            if (drafted && draw_on) {
+                df2_drawn_pos_ = p + a + 1;
+                df2_drawn_anchor_ = outv[(size_t) a];
+                df2_drawn_n_ = n_dr;
             }
             if (!drafted) {
                 std::printf("ERR %s\n", runtime_.err.c_str());
@@ -481,6 +540,10 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
                 tk_valid = true;
             }
         }
+    if (df2_early_committed) {
+        runtime_.dflash2.note_commit_kept(a + 1, p);
+        df2_early_committed = false;
+    }
     return drafted;
 }
 

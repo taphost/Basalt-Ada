@@ -9,6 +9,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+#include "basalt/platform/system.hpp"
 #include <algorithm>
 #include <thread>
 #include <utility>
@@ -35,13 +36,9 @@ bool Prefill::Run::Chunk::publish_route(int64_t layer) {
 }
 
 bool Prefill::Run::Chunk::start_stream() {
-    // On Windows WDDM, per-layer host readbacks of routing counts serialize batched submissions
+    // On WDDM (Windows or WSL2), per-layer host readbacks of routing counts serialize batched submissions
     // (~32 ms/layer), costing far more than the skipped pinned copies save (#1208).
-#if defined(_WIN32)
-    const bool readbacks_stall = true;
-#else
-    const bool readbacks_stall = false;
-#endif
+    const bool readbacks_stall = basalt::platform::gpu_memory_pages();
     if (!basalt::kernels::loop_adapter().loaded() && stream_all && first_stage && single_chunk && LB == 0 &&
         LE == g.n_layers && !ppc && m.hist_on && !readbacks_stall) {
         const size_t bytes = (size_t) g.n_layers * g.n_expert * sizeof(uint32_t);

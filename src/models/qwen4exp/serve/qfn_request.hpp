@@ -74,8 +74,9 @@ public:
     }
     void relax_note_forced(int a);
     int accept_drafts(int T);
-    bool resample_row(int row, int64_t pos, const std::vector<float>& bias, int32_t& tok, std::string& e) {
-        return cv->resample_row(row, pos, bias, tok, e);
+    bool resample_row(int row, int64_t pos, const uint32_t* allow_mask, size_t n_words, const float* bias,
+                      int32_t& tok, std::string& e) {
+        return cv->resample_row(row, pos, allow_mask, n_words, bias, tok, e);
     }
     bool copy_logits(int row, float* out) { return cv->copy_logits(row, out); }
     bool row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
@@ -160,6 +161,10 @@ private:
     int64_t relaxed_kept{};
     std::vector<int32_t> drafts{};
     std::vector<float> dprob{};
+    int64_t df2_drawn_pos_{-1};
+    int32_t df2_drawn_anchor_{-1};
+    int df2_drawn_n_{0};
+    bool df2_early_committed{false};
     basalt::core::DraftCumAdapt cum_adapt{runtime_.draft_table()};   // this request's draft threshold
     std::vector<int32_t> sbuf{};
     int64_t sfx_windows{};

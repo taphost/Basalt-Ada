@@ -79,6 +79,7 @@ public:
     /// rows it waits for before layer 1 are few; the chunks after it are `chunk()` long.
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
     void set_dflash2(core::QfnDflash2* d) { dflash2_ = d; }
+    void set_dflash2_defer_commit(bool on) { dflash2_defer_commit_ = on; }
     /// Points the prompt path at another session's state (a view of `ss` with a batch slot's state fields) for the
     /// next runs; the buffers and the layer range stay.
     void set_session(core::SessionState& ss);
@@ -217,6 +218,7 @@ private:
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
     core::QfnDflash2* dflash2_ = nullptr;
+    bool dflash2_defer_commit_ = false;
     int64_t stage_lb_ = 0, stage_le_ = -1;
     int64_t head_chunk_ = 0;
     Prefill* next_ = nullptr;

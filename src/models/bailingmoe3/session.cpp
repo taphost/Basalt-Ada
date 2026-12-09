@@ -569,10 +569,18 @@ public:
         return {};
     }
 
-    model::Result resample_row(int row, const float* bias, int32_t& token) override {
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
         if (row < 0 || row >= last_window_n_) return {model::Status::Error, "bailingmoe3: resample_row out of range"};
         std::string err;
         kernels::SamplerParams sp = sampling_;
+        if (allow_mask) {
+            const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
+            if (!d_mask_ && !dalloc(d_mask_, (((size_t) g_.n_vocab + 31u) / 32u), "d_mask", err))
+                return {model::Status::Error, err};
+            if (!ck(cudaMemcpyAsync(d_mask_, allow_mask, bytes, cudaMemcpyHostToDevice, stream_),
+                    "resample_mask h2d", err))
+                return {model::Status::Error, err};
+        }
         if (bias) {
             if (!d_resample_bias_ && !dalloc(d_resample_bias_, (size_t) g_.n_vocab, "d_resample_bias", err))
                 return {model::Status::Error, err};
@@ -581,7 +589,8 @@ public:
                     "resample_bias h2d", err))
                 return {model::Status::Error, err};
         }
-        sp.logit_bias = bias ? d_resample_bias_ : nullptr;
+        sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
+        sp.allow_mask = allow_mask ? d_mask_ : nullptr;
         sp.counter = sampling_.counter + (uint64_t) row;
         sp.n_drawn = 0;
         const int* hist_row = (history_len_ > 0 && d_hist_) ? (d_hist_ + (size_t) row * (size_t) history_len_) : nullptr;
@@ -1886,6 +1895,7 @@ private:
         dfree(d_hist_);
         dfree(d_bias_);
         dfree(d_resample_bias_);
+        dfree(d_mask_);
         dfree(d_lp_scratch_);
         dfree(d_lp_out_);
         dfree(d_mla_scratch_);
@@ -2022,6 +2032,7 @@ private:
     size_t hist_cap_ = 0;
     float* d_bias_ = nullptr;
     float* d_resample_bias_ = nullptr;
+    uint32_t* d_mask_ = nullptr;
     bool bias_on_ = false;
     float* d_lp_scratch_ = nullptr;
     float* d_lp_out_ = nullptr;

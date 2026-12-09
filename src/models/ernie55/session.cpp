@@ -563,13 +563,15 @@ public:
         return {};
     }
 
-    model::Result resample_row(int row, const float* bias, int32_t& token) override {
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
         if (row < 0 || row >= last_window_n_) return {model::Status::Error, "ernie55: resample_row out of range"};
         cudaSetDevice(m_.device());
         std::string err;
-        if (bias && !device_bias(d_mask_, bias, err)) return {model::Status::Error, err};
+        if (allow_mask && !device_mask(d_mask_, allow_mask, err)) return {model::Status::Error, err};
+        if (bias && !device_bias(d_resample_bias_, bias, err)) return {model::Status::Error, err};
         kernels::SamplerParams sp = sampling_;
-        sp.logit_bias = bias ? d_mask_ : (bias_on_ ? d_bias_ : nullptr);
+        sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
+        sp.allow_mask = allow_mask ? d_mask_ : nullptr;
         sp.counter += (uint64_t) row;
         const int32_t* hrow = history_len_ > 0 ? d_hist_ + (size_t) row * (size_t) history_len_ : nullptr;
         kernels::sample_tokens(d_logits_ + (size_t) row * g_.n_vocab, 1, g_.n_vocab, hrow, history_len_, sp, d_picks_,
@@ -2581,7 +2583,7 @@ private:
         dfree(d_sel_idx_); dfree(d_idx_scores_); dfree(d_ff_g_); dfree(d_ff_u_); dfree(d_ff_h_); dfree(d_rlogits_); dfree(d_exp_ids_);
         dfree(d_exp_w_); dfree(d_x_lat_); dfree(d_lat_sum_); dfree(d_lat_norm_); dfree(d_routed_out_); dfree(d_exp_out_);
         dfree(d_logits_); dfree(d_picks_); dfree(d_lp_scratch_); dfree(d_lp_out_); dfree(d_mmq_bounds_); dfree(d_mmq_iota_);
-        dfree(d_bias_); dfree(d_mask_); dfree(d_hist_); d_hist_cap_ = 0;
+        dfree(d_bias_); dfree(d_resample_bias_); dfree(d_mask_); dfree(d_hist_); d_hist_cap_ = 0;
         dfree(d_attn_part_); dfree(d_attn_qlat_); dfree(d_bf16_x_);
         dfree(d_xq_); dfree(d_xq_lat_); dfree(d_exp_scratch_); dfree(d_grp_ptr_); dfree(d_grp_start_); dfree(d_n_groups_);
         dfree(d_ent_dst_); dfree(d_ent_tok_); dfree(d_feat_);
@@ -2610,6 +2612,12 @@ private:
         const size_t bytes = (size_t) g_.n_vocab * sizeof(float);
         if (!dev && !ck(cudaMalloc(&dev, bytes), "logit bias", err)) return false;
         return ck(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_), "logit bias copy", err);
+    }
+
+    bool device_mask(uint32_t*& dev, const uint32_t* host, std::string& err) {
+        const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
+        if (!dev && !ck(cudaMalloc(&dev, bytes), "grammar mask", err)) return false;
+        return ck(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_), "grammar mask copy", err);
     }
 
     bool ensure_hist(size_t elems, std::string& err) {
@@ -2655,7 +2663,8 @@ private:
     int64_t kv_bytes_ = 0;
     int last_window_n_ = 0;
     bool bias_on_ = false;
-    float *d_bias_ = nullptr, *d_mask_ = nullptr;
+    float *d_bias_ = nullptr, *d_resample_bias_ = nullptr;
+    uint32_t* d_mask_ = nullptr;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_cap_ = 0;
     int history_len_ = 0;

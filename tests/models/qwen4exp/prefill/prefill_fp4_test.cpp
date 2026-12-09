@@ -138,6 +138,9 @@ float e2m1_round(float v) {
     return v < 0 ? -val[c] : val[c];
 }
 void a4_round(const float* x, float* y, int n) {
+#if BASALT_CUDA_CC < 100
+    for (int i = 0; i < n; ++i) y[i] = f16(x[i]);
+#else
     float amax = 0.0f;
     for (int i = 0; i < n; ++i) amax = std::max(amax, std::fabs(x[i]));
     const float g = amax * (1.0f / (6.0f * 448.0f)), inv_g = amax > 0.0f ? 1.0f / g : 0.0f;
@@ -148,6 +151,7 @@ void a4_round(const float* x, float* y, int n) {
         const float inv = sd > 0.0f ? 1.0f / (sd * g) : 0.0f;
         for (int j = 0; j < 16; ++j) y[b + j] = e2m1_round(x[b + j] * inv) * sd * g;
     }
+#endif
 }
 
 struct Err {
@@ -330,7 +334,6 @@ void run_fp4(F4& f, Bufs& b, const Layer& L, const float* x_dev, const int32_t* 
 bool token_planes_match(const F4& f, const Layer& L, const float* x_dev, const int32_t* src_dev, cudaStream_t s) {
     const int64_t rows = (int64_t) L.T * K;
     const size_t n = L.order.size();
-    constexpr int NKT = N / 128, ST = 4608;
     Dev a4t(fp4::token_bytes(L.T, N)), gst((size_t) L.T * 4), bounds((n + 1) * 4);
     ck(cudaMemcpyAsync(bounds.p, L.bh.data(), (n + 1) * 4, cudaMemcpyHostToDevice, s), "bounds");
     fp4::plan(bounds.as<int32_t>(), (int) n, f.tox.as<int32_t>(), s);
@@ -339,15 +342,22 @@ bool token_planes_match(const F4& f, const Layer& L, const float* x_dev, const i
     fp4::quantize_tokens(x_dev, L.T, N, N, a4t.p, gst.as<float>(), s);
     ck(cudaStreamSynchronize(s), "sync planes");
     std::vector<uint8_t> tiles(f.a4x.bytes), tok(a4t.bytes);
-    std::vector<float> gs(f.gsx.bytes / 4), gt((size_t) L.T);
-    std::vector<int32_t> tox(n + 1);
     ck(cudaMemcpy(tiles.data(), f.a4x.p, tiles.size(), cudaMemcpyDeviceToHost), "d");
     ck(cudaMemcpy(tok.data(), a4t.p, tok.size(), cudaMemcpyDeviceToHost), "d");
+    int64_t bad = 0;
+#if BASALT_CUDA_CC < 100
+    for (int64_t r = 0; r < rows; ++r) {
+        const int32_t t = L.src[(size_t) r];
+        bad += std::memcmp(tiles.data() + (size_t) r * N * 2, tok.data() + (size_t) t * N * 2, N * 2) != 0;
+    }
+#else
+    constexpr int NKT = N / 128, ST = 4608;
+    std::vector<float> gs(f.gsx.bytes / 4), gt((size_t) L.T);
+    std::vector<int32_t> tox(n + 1);
     ck(cudaMemcpy(gs.data(), f.gsx.p, gs.size() * 4, cudaMemcpyDeviceToHost), "d");
     ck(cudaMemcpy(gt.data(), gst.p, gt.size() * 4, cudaMemcpyDeviceToHost), "d");
     ck(cudaMemcpy(tox.data(), f.tox.p, tox.size() * 4, cudaMemcpyDeviceToHost), "d");
     const uint8_t* scales = tok.data() + (size_t) L.T * (N / 2);
-    int64_t bad = 0;
     for (size_t j = 0; j < n; ++j)
         for (int32_t r = L.bh[j]; r < L.bh[j + 1]; ++r) {
             const int64_t pos = (int64_t) tox[j] * 64 + (r - L.bh[j]), tile = pos / 64;
@@ -362,6 +372,7 @@ bool token_planes_match(const F4& f, const Layer& L, const float* x_dev, const i
                 bad += std::memcmp(tp + 4096 + rr * 8, scales + (size_t) t * (N / 16) + kt * 8, 8) != 0;
             }
         }
+#endif
     std::printf("  token planes == the tiles' codes, scales and token scales (bitwise, %lld rows): %s\n", (long long) rows,
                 bad == 0 ? "yes" : "NO");
     return bad == 0;
@@ -495,8 +506,13 @@ bool edge_activations(const std::vector<std::vector<uint8_t>>& host, const std::
         if ((c / 16) % 2 == 1) t1[c] = 0.0f;
         if (c < N / 2) t2[c] = 0.0f;
         t3[c] *= 1e-30f;
+#if BASALT_CUDA_CC < 100
+        t4[c] *= 1e3f;
+        t5[c] *= (c / 16 == 7) ? 1e3f : 1e-30f;
+#else
         t4[c] *= 1e30f;
         t5[c] *= (c / 16 == 7) ? 1e30f : 1e-30f;
+#endif
         t7[c] = c == 1234 ? 1e-30f : 0.0f;
     }
     Dev x_dev((size_t) R * N * 4);
@@ -596,6 +612,107 @@ bool edge_activations(const std::vector<std::vector<uint8_t>>& host, const std::
             ok &= good;
         }
     }
+    return ok;
+}
+
+bool geom_2048_512(cudaStream_t s) {
+    constexpr int GN = 2048, GFF = 512, GT = 150, GE = 2;
+    constexpr size_t G_ROW = (size_t) GN / 64 * 36, D_ROW_G = (size_t) GFF / 64 * 36;
+    constexpr size_t UP_G = G_ROW * GFF, DN_G = 2 * UP_G, TL_G = DN_G + D_ROW_G * GN, SZ_G = TL_G + 16;
+    std::mt19937 rng(2048);
+    const auto* tr = ggml_get_type_traits(GGML_TYPE_NVFP4);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> ex(-6.0f, 2.0f), ts(0.004f, 0.03f);
+    std::vector<std::vector<uint8_t>> host(GE, std::vector<uint8_t>(SZ_G));
+    std::vector<std::array<float, 3>> tails(GE);
+    std::vector<std::unique_ptr<Dev>> dev;
+    std::vector<const uint8_t*> blob(GE);
+    std::vector<float> row(GN);
+    for (int e = 0; e < GE; ++e) {
+        auto fill = [&](uint8_t* dst, int rows, int cols, size_t rb) {
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < cols; c += 16) {
+                    const float m = std::exp2(ex(rng));
+                    for (int j = 0; j < 16; ++j) row[(size_t) (c + j)] = nd(rng) * m;
+                }
+                tr->from_float_ref(row.data(), dst + (size_t) r * rb, cols);
+            }
+        };
+        fill(host[e].data(), 2 * GFF, GN, G_ROW);
+        fill(host[e].data() + DN_G, GN, GFF, D_ROW_G);
+        for (int i = 0; i < 3; ++i) tails[e][i] = ts(rng);
+        const float t4[4] = {tails[e][0], tails[e][1], tails[e][2], 0.0f};
+        std::memcpy(host[e].data() + TL_G, t4, 16);
+        dev.push_back(std::make_unique<Dev>(SZ_G));
+        ck(cudaMemcpy(dev.back()->p, host[e].data(), SZ_G, cudaMemcpyHostToDevice), "blob2048");
+        blob[e] = dev.back()->as<uint8_t>();
+    }
+    std::vector<float> x((size_t) GT * GN);
+    for (float& v : x) v = nd(rng);
+    const int32_t bh[3] = {0, 80, GT};
+    std::vector<int32_t> ids(GT);
+    for (int i = 0; i < GT; ++i) ids[i] = i;
+    Dev x_dev(x.size() * 4), ids_dev(GT * 4), b_dev(12);
+    Dev a4x(fp4::token_bytes(GT, GN)), gsx((size_t) GT * 4);
+    Dev h((size_t) (GT + kGuardRows) * GFF * 4), a4h(fp4::a4_bytes(GT, GFF, GROUP) + kGuardBytes),
+        gsh(fp4::scale_count(GT, GROUP) * 4 + kGuardBytes), th(2 * (GROUP + 1) * 4), dm((size_t) GT * GN * 4);
+    ck(cudaMemcpy(x_dev.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x2048");
+    ck(cudaMemcpy(ids_dev.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "ids2048");
+    ck(cudaMemcpy(b_dev.p, bh, sizeof(bh), cudaMemcpyHostToDevice), "b2048");
+    ck(cudaMemsetAsync(a4h.p, 0xff, a4h.bytes, s), "clr2048");
+    ck(cudaMemsetAsync(dm.p, 0xff, dm.bytes, s), "clr2048");
+    fp4::quantize_tokens(x_dev.as<float>(), GT, GN, GN, a4x.p, gsx.as<float>(), s);
+    fp4::Group g;
+    g.n = GE;
+    g.n_embd = GN;
+    g.n_ff = GFF;
+    for (int e = 0; e < GE; ++e) g.blob[e] = blob[e];
+    g.bounds_host = bh;
+    g.bounds_dev = b_dev.as<int32_t>();
+    g.ids = ids_dev.as<int32_t>(); g.a4x = a4x.p; g.gsx = gsx.as<float>(); g.tokens = GT;
+    g.down_off = DN_G; g.tail_off = TL_G;
+    g.h = h.as<float>(); g.dm = dm.as<float>();
+    g.a4h = a4h.p; g.gsh = gsh.as<float>(); g.toh = th.as<int32_t>(); g.rel = g.toh + (GROUP + 1);
+    fp4::run_group(g, 1 << 20, s);
+    ck(cudaStreamSynchronize(s), "sync2048");
+    const bool guards = guard_clear(a4h.p, fp4::a4_bytes(GT, GFF, GROUP), a4h.bytes);
+    const std::vector<float> got = download(dm, (size_t) GT * GN);
+    std::vector<float> ref((size_t) GT * GN);
+    for (int e = 0; e < GE; ++e) {
+        std::vector<float> wgu((size_t) 2 * GFF * GN), wd((size_t) GN * GFF);
+        for (int r = 0; r < 2 * GFF; ++r) tr->to_float(host[e].data() + (size_t) r * G_ROW, wgu.data() + (size_t) r * GN, GN);
+        for (int r = 0; r < GN; ++r) tr->to_float(host[e].data() + DN_G + (size_t) r * D_ROW_G, wd.data() + (size_t) r * GFF, GFF);
+        const float sg = tails[e][0], su = tails[e][1], sd = tails[e][2];
+        for (int p = bh[e]; p < bh[e + 1]; ++p) {
+            std::vector<float> x4(GN), h4(GFF), h4r(GFF);
+            a4_round(x.data() + (size_t) p * GN, x4.data(), GN);
+            for (int k = 0; k < GFF; ++k) {
+                double gg = 0, uu = 0;
+                for (int c = 0; c < GN; ++c) {
+                    gg += (double) wgu[(size_t) k * GN + c] * x4[c];
+                    uu += (double) wgu[(size_t) (GFF + k) * GN + c] * x4[c];
+                }
+                gg *= sg; uu *= su;
+                h4[k] = (float) (gg / (1.0 + std::exp(-gg)) * uu * sd);
+            }
+            a4_round(h4.data(), h4r.data(), GFF);
+            for (int o = 0; o < GN; ++o) {
+                double a = 0;
+                for (int k = 0; k < GFF; ++k) a += (double) wd[(size_t) o * GFF + k] * h4r[k];
+                ref[(size_t) p * GN + o] = (float) a;
+            }
+        }
+    }
+    double e2 = 0, r2 = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const double d = (double) got[i] - ref[i];
+        e2 += d * d;
+        r2 += (double) ref[i] * ref[i];
+    }
+    const double rms = r2 > 0 ? std::sqrt(e2 / r2) : 0;
+    const bool ok = guards && rms <= 1e-4;
+    std::printf("  2048x512 group path vs reference: rms %.3e (tol 1e-4), guards: %s -> %s\n", rms,
+                guards ? "clear" : "WRITTEN", ok ? "ok" : "FAIL");
     return ok;
 }
 
@@ -818,7 +935,8 @@ int parity(cudaStream_t s) {
     bool split_ok = split_equivalence("routing A (2 hot experts)", L, x_dev.as<float>(), blob, s);
     split_ok &= split_equivalence("routing B (5 hot experts)", Lb, x_dev.as<float>(), blob, s);
     const bool edge_ok = edge_activations(host, blob, s);
-    const bool ok = split_ok && edge_ok && fe.rms <= 0.2 && fm.rms <= 0.2 && grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
+    const bool g2048_ok = geom_2048_512(s);
+    const bool ok = split_ok && edge_ok && g2048_ok && fe.rms <= 0.2 && fm.rms <= 0.2 && grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
                     ef.rms <= 2e-2 && same_gather && zero_ok &&
                     f4gu <= 1e-5 && f4dn.rms <= 1e-4 && indep && planes_ok && fused_same && hrms <= 1e-5;
     std::printf("parity: %s\n", ok ? "PASS" : "FAIL");
@@ -899,6 +1017,28 @@ void bench(cudaStream_t s) {
                 1e3 * ms4 / R, flop4 / (1e3 * ms4 / R) * 1e-6, 1e3 * msp / R, flop4 / (1e3 * msp / R) * 1e-6, ms4 / msp);
     std::printf("bench: NVFP4 MMQ layer, %d tokens x top %d over %d experts (%zu with rows): %.1f us, %.1f TFLOP/s "
                 "(gathers + q8_1 + gate/up + SwiGLU + down)\n", T, K, E, L.order.size(), us, flop / us * 1e-6);
+    for (int Tc : {1024, 2048, 4096, 16384}) {
+        const Layer Lc = route(Tc, E, rng, 0);
+        const int64_t rc = (int64_t) Tc * K;
+        Bufs bc(rc, Lc.bh.size());
+        F4 fc(rc, Lc.order.size());
+        F4Run rc_run(rc);
+        auto run_m = [&]() { run_mmq(ctx, bc, Lc, x_dev.as<float>(), src_dev.as<int32_t>(), blob, true, s); };
+        auto run_p = [&]() { enqueue_fp4_group(fc, rc_run, bc, Lc, x_dev.as<float>(), src_dev.as<int32_t>(), blob, (int64_t) 1 << 40, s); };
+        for (int w = 0; w < 2; ++w) { run_m(); run_p(); }
+        cudaEventRecord(e0, s);
+        for (int r = 0; r < R; ++r) run_m();
+        cudaEventRecord(e1, s);
+        ck(cudaEventSynchronize(e1), "mmq c");
+        float mm = 0; cudaEventElapsedTime(&mm, e0, e1);
+        cudaEventRecord(e0, s);
+        for (int r = 0; r < R; ++r) run_p();
+        cudaEventRecord(e1, s);
+        ck(cudaEventSynchronize(e1), "fp4 c");
+        float mp = 0; cudaEventElapsedTime(&mp, e0, e1);
+        std::printf("bench crossover T=%5d (%zu experts): MMQ %.1f us vs FP4 group %.1f us (FP4 x%.2f)\n",
+                    Tc, Lc.order.size(), 1e3 * mm / R, 1e3 * mp / R, mm / mp);
+    }
 }
 
 }  // namespace

@@ -200,7 +200,7 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
 }
 
 void ple_key_rows(const float* emb, int T, const PleWeights& w, float* key, void* q8_1, void* stream) {
-    if (!emb || !key || !stream || T < 1 || T > 8) throw std::invalid_argument("ple_key_rows: null input or rows outside 1..8");
+    if (!emb || !key || !stream || T < 1 || T > 64) throw std::invalid_argument("ple_key_rows: null input or rows outside 1..64");
     const int n_embd = ple_n_embd(), hc_dim = ple_hc_dim();
     if (w.key_bf16 != nullptr) {
         bf16_gemv_fp32_mmvf_multi(emb, n_embd, w.key_bf16, key, hc_dim, n_embd, hc_dim, T, stream);

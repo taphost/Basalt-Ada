@@ -6,6 +6,7 @@
 #include "basalt/kernels/packed_byte.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
+#include "fwht256.cuh"   // fwht256_regs: the merge's un-rotation of a rotated pool
 #include "smem_opt_in.cuh"
 
 #include <cuda_fp16.h>
@@ -117,6 +118,7 @@ struct AttnArgs {
     const float* q_full;       // non-null: the gated output too
     float* attn_gated;
     void* xq;                  // non-null (with the gated output): the gated rows' q8_1 blocks
+    bool rot = false;          // the pools hold rotated K/V: un-turn each head's output before the gate
 };
 
 // k8 of the row's dimensions [d0, d0+8) as the reference's load8 computes them
@@ -430,7 +432,21 @@ __device__ __forceinline__ void attn_merge_dev(const AttnArgs& a, int h, int qi,
         acc = fmaf(pa[(size_t) c * cs], w, acc);
     }
     const int n_head = a.n_kv_heads * G;
-    const float o = L > 0.0f ? acc / L : 0.0f;
+    float o = L > 0.0f ? acc / L : 0.0f;
+    if (a.rot) {
+        // The pool's keys are rotated, so the merged output is in the rotated domain. Every warp turns the head's 256
+        // values back from the same shared row with fwht256_regs (the same butterflies and stage order as
+        // fwht256_kernel, the 1/16 applied on the load), and each thread reads back the element it transformed.
+        float* xs = s_red + WARPS;
+        xs[d] = o;
+        __syncthreads();
+        const int lane = d & 31;
+        float reg[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) reg[j] = xs[j * 32 + lane];
+        basalt::kernels::fwht256_regs(reg, lane, 0.0625f);
+        o = reg[d >> 5];
+    }
     a.attn[((size_t) qi * n_head + h) * HD + d] = o;
     if (a.attn_gated != nullptr) {
         const float raw = a.q_full[((size_t) qi * n_head + h) * 2 * HD + HD + d];
@@ -783,25 +799,29 @@ void launch_dec_attn_g(AttnArgs& a, int mode, const QsaShapes& s, int64_t n_q, c
         opt_in<G * 16 + 0>(attn_chunk_v2<0, false, G>, bytes);
         launch_pdl(attn_chunk_v2<0, false, G>, grid, dim3(THREADS), bytes, st, a);
     }
-    const size_t mbytes = (size_t) (2 * a.n_chunks + WARPS) * sizeof(float);
+    const size_t mbytes = (size_t) (2 * a.n_chunks + WARPS + HD) * sizeof(float);
     if (merge_after != nullptr) cudaStreamWaitEvent(st, (cudaEvent_t) merge_after, 0);
     if (a.chunk == 0) launch_pdl(draft_merge<G>, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
     else launch_pdl(attn_merge_v2<G>, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
 }
 
 template <int G>
-void launch_dec_attn_seg_g(AttnArgs& a, bool int8, const QsaShapes& s, int64_t n_q, cudaStream_t st) {
+void launch_dec_attn_seg_g(AttnArgs& a, int mode, const QsaShapes& s, int64_t n_q, cudaStream_t st) {
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    if (int8) {
+    if (mode == 1) {
         constexpr size_t bytes = sizeof(ChunkSmem<1, G>);
         opt_in<G * 16 + 2>(attn_chunk_v2<1, true, G>, bytes);
         launch_pdl(attn_chunk_v2<1, true, G>, grid, dim3(THREADS), bytes, st, a);
+    } else if (mode == 5) {
+        constexpr size_t bytes = sizeof(ChunkSmem<5, G>);
+        opt_in<G * 16 + 7>(attn_chunk_v2<5, true, G>, bytes);
+        launch_pdl(attn_chunk_v2<5, true, G>, grid, dim3(THREADS), bytes, st, a);
     } else {
         constexpr size_t bytes = sizeof(ChunkSmem<0, G>);
         opt_in<G * 16 + 3>(attn_chunk_v2<0, true, G>, bytes);
         launch_pdl(attn_chunk_v2<0, true, G>, grid, dim3(THREADS), bytes, st, a);
     }
-    const size_t mbytes = (size_t) (2 * a.n_chunks + WARPS) * sizeof(float);
+    const size_t mbytes = (size_t) (2 * a.n_chunks + WARPS + HD) * sizeof(float);
     launch_pdl(attn_merge_v2<G>, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
 }
 
@@ -831,7 +851,7 @@ bool qsa_dec_attn_fused_route(const QsaAttnPools& pools, const QsaShapes& s) {
 
 void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                   const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream, const float* q_full,
-                  float* attn_gated, void* xq, void* merge_after) {
+                  float* attn_gated, void* xq, void* merge_after, bool rotate_out) {
     if (n_q <= 0) return;
     const int g = qsa_ratio(s);
     if (g == 0 || kv_mode_of(pools) < 0 || pools.page_table == nullptr || cap <= 0 || !scratch || !ids || !steps || n_q > 65535) {
@@ -850,6 +870,7 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     a.attn_gated = q_full != nullptr ? attn_gated : nullptr;
     cudaStream_t st = (cudaStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
+    a.rot = rotate_out;
     if (g == 8) launch_dec_attn_g<8>(a, mode, s, n_q, st, merge_after);
     else launch_dec_attn_g<12>(a, mode, s, n_q, st, merge_after);
     const cudaError_t e = cudaGetLastError();
@@ -859,13 +880,25 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     }
 }
 
-void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int32_t* ids, const int32_t* steps,
+void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int mode, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
-                      const float* q_full, float* attn_gated, void* xq) {
+                      const float* q_full, float* attn_gated, void* xq, bool rotate_out) {
     if (n_q <= 0) return;
     const int g = qsa_ratio(s);
     if (g == 0 || cap <= 0 || !scratch || !ids || !steps || n_q > 65535 || t.n_rows < n_q) {
         basalt::log::error("basalt", "qsa_dec_attn_seg: unsupported geometry, table or buffers");
+        std::exit(1);
+    }
+    if (mode != 0 && mode != 1 && mode != 5) {
+        basalt::log::error("basalt", "qsa_dec_attn_seg: unsupported mode %d (0 fp16, 1 int8, 5 q4_0)", mode);
+        std::exit(1);
+    }
+    if (rotate_out && mode != 5) {
+        basalt::log::error("basalt", "qsa_dec_attn_seg: rotate_out is only for mode 5 (q4_0)");
+        std::exit(1);
+    }
+    if (!rotate_out && mode == 5 && q_full != nullptr) {
+        basalt::log::error("basalt", "qsa_dec_attn_seg: mode 5 needs rotate_out to gate in the merge");
         std::exit(1);
     }
     AttnArgs a;
@@ -879,8 +912,9 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int
     a.attn_gated = q_full != nullptr ? attn_gated : nullptr;
     cudaStream_t st = (cudaStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
-    if (g == 8) launch_dec_attn_seg_g<8>(a, int8, s, n_q, st);
-    else launch_dec_attn_seg_g<12>(a, int8, s, n_q, st);
+    a.rot = rotate_out;
+    if (g == 8) launch_dec_attn_seg_g<8>(a, mode, s, n_q, st);
+    else launch_dec_attn_seg_g<12>(a, mode, s, n_q, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_dec_attn_seg: %s", cudaGetErrorString(e));

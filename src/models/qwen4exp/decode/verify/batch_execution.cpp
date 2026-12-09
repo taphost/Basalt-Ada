@@ -111,35 +111,6 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     return true;
 }
 
-// The staged share's RAM addresses (a mapped, 16-byte aligned copy or 0), read again when the source's places moved
-// since: between windows, on the window's stream ahead of it.  The last window synchronized its stream, so the host
-// copy is free to rewrite.
-bool Verifier::dm_stage_places(std::string& err) {
-    DecMoe* d = dm_;
-    if (d == nullptr || d->stage_src == nullptr) return true;
-    const uint64_t gen = warm_src_->places_generation();
-    if (gen == d->stage_gen) return true;
-    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-        err = std::string("verify: the staged share's sync: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
-    }
-    const ModelGeometry& g = *g_;
-    const int64_t LE = g.n_layers * g.n_expert;
-    bool changed = false;
-    for (int64_t i = 0; i < LE; ++i) {
-        const unsigned long long p = (unsigned long long) warm_src_->device_alias(i / g.n_expert, i % g.n_expert);
-        const unsigned long long v = (p & 15ull) == 0 ? p : 0ull;
-        changed = changed || d->stage_host[i] != v;
-        d->stage_host[i] = v;
-    }
-    d->stage_gen = gen;
-    if (changed && cudaMemcpyAsync(d->stage_src, d->stage_host, (size_t) LE * 8, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-        err = std::string("verify: the staged share's addresses: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
-    }
-    return true;
-}
-
 bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
                              PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
     using namespace basalt::kernels;
@@ -149,9 +120,8 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     gs_split_ = false;
     if (!stage_batch(rows, lens, S, tokens, pos, err)) return false;
     const int R = last_t_;   // the window's rows
-    const bool dm = dm_ != nullptr && batch_dm_;
+    const bool dm = dm_ != nullptr && R <= dm_rows();
     if (dm && !dm_begin(err, nullptr)) return false;
-    if (dm && !dm_stage_places(err)) return false;
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
@@ -287,16 +257,34 @@ bool Verifier::sample_rows(int S, std::string& err) {
                         basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab_) > basalt::kernels::kSamplerNarrowMax);
     }
     if (wide && !exact_head_rows(S, err)) return false;
-    for (int t = 0; t < S; ++t) {
-        basalt::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
-        const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;
-        if ((sp.greedy || sp.temperature <= 0.0f) && !pen) continue;   // the recorded greedy pick stands
-        sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
-        if (!pen) sp.penalty_last_n = 0;
-        basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
-                                       pen ? bh_d_ + (size_t) t * (size_t) bh_len_ : nullptr, pen ? bh_len_ : 0, sp,
-                                       m_out_ + t, cs_);
-        any = true;
+    for (int sg = 0, r0 = 0; sg < last_nseg_; r0 += last_seg_len_[sg], ++sg) {
+        const int n = last_seg_len_[sg];
+        for (int j = 0; j < n; ++j) {
+            const int t = r0 + j;
+            basalt::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
+            if (sp.n_drawn > 0) {
+                if (j < sp.n_drawn && sp.drafts != nullptr && sp.q_ids != nullptr && sp.q_p != nullptr) {
+                    sp.drafts += j;
+                    sp.q_ids += (size_t) j * (size_t) sp.q_n;
+                    sp.q_p += (size_t) j * (size_t) sp.q_n;
+                    sp.n_drawn = 1;
+                } else {
+                    sp.n_drawn = 0;
+                    sp.drafts = nullptr;
+                    sp.q_ids = nullptr;
+                    sp.q_p = nullptr;
+                    sp.q_n = 0;
+                }
+            }
+            const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;
+            if ((sp.greedy || sp.temperature <= 0.0f) && !pen) continue;   // the recorded greedy pick stands
+            sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
+            if (!pen) sp.penalty_last_n = 0;
+            basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
+                                           pen ? bh_d_ + (size_t) t * (size_t) bh_len_ : nullptr, pen ? bh_len_ : 0, sp,
+                                           m_out_ + t, cs_);
+            any = true;
+        }
     }
     if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;

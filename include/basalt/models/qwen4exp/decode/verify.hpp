@@ -159,6 +159,10 @@ public:
     /// The window capacity in rows given to init.  A batch planner must never build a window with more rows than this;
     /// kVerifyMaxT only bounds the graphs, not this verifier.
     int max_t() const { return max_t_; }
+    /// Maximum rows of one solo verify window (at most kVerifySegMaxT).
+    int solo_max_t() const { return max_t_ < 8 ? max_t_ : 8; }
+    /// Maximum rows of a device-planned MoE tail window (12 with peer, up to 32 single-card).
+    int dm_rows() const;
     /// The bytes of the device arena init carved.
     uint64_t arena_held() const { return arena_held_; }
     /// The stream its windows and commits run on.
@@ -167,7 +171,7 @@ public:
     // Solo uses the device MoE at every valid width; segmented windows also require batch_dm_.
     bool loan_cpu_misses(int segmented_rows = 0) const {
         return dm_ != nullptr && !ar_on() && route_prior_ <= 0 && route_tail_skip_ <= 0 &&
-               (segmented_rows == 0 || batch_dm_);
+               (segmented_rows == 0 || (batch_dm_ && segmented_rows <= dm_rows()));
     }
 
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
@@ -198,11 +202,13 @@ public:
     /// clears it.  Applies to this verifier's own sampling only: the drafter never sees it.  Call before set_sampling;
     /// copied to the final stage's device only when it changed.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
-    /// Draws row `t` of the window just run again, with `bias` (one float per vocabulary entry, -inf bans) in place of
-    /// the request's logit_bias; the penalties, the filters and the position's draw are the window's own. `pos0` is the
-    /// window's first position; a batch window's row ignores it and draws with its own slot's sampling and position.
-    /// The token is in `token`; the window's other rows are untouched.
-    bool resample_row(int t, int64_t pos0, const std::vector<float>& bias, int32_t& token, std::string& err);
+    /// Draws row `t` of the window just run again under optional packed allow bitmask `allow_mask` (`n_words` uint32_t
+    /// words; bit 0 bans) and optional per-token `bias` (`n_vocab` floats, overriding the request's logit_bias for this
+    /// draw when non-null), keeping penalties, filters and position draw. `pos0` is the window's first position; a
+    /// batch window's row ignores it and draws with its own slot's sampling and position. The token is in `token`; the
+    /// window's other rows are untouched.
+    bool resample_row(int t, int64_t pos0, const uint32_t* allow_mask, size_t n_words, const float* bias,
+                      int32_t& token, std::string& err);
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len` int32
     /// slots at that stride (`basalt::kernels::penalty_rows` builds them), most recent token LAST, unused front slots
@@ -299,6 +305,10 @@ public:
     /// `f` runs on the calling thread of the next `run`, once the host has served the last layer's ring (every routed
     /// entry of the window has been counted) and before the window's end is awaited.
     void set_served_hook(std::function<void()> f) { served_hook_ = std::move(f); }
+    /// Single-GPU, whole-model event recorded right before the LM head starts, so a drafter can overlap its KV commit.
+    cudaEvent_t df_taps_event() const;
+    /// `f` runs on the calling thread right after the window's graph is submitted and queried.
+    void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
 
     // ================================ SEVERAL SEQUENCES IN ONE WINDOW ================================
     //
@@ -422,7 +432,6 @@ private:
     bool gs_move(bool to_peer, std::string& err);
     bool dm_sync(std::string& err);        ///< the residency tables to the devices, before a window
     bool dm_begin(std::string& err, DecodeGaps* gm);   ///< the tail's window start (tables, flags, the peer window)
-    bool dm_stage_places(std::string& err);            ///< the staged share's RAM addresses, read again when they moved
     bool dm_end(std::string& err);         ///< the peer window's end
     void dm_free();
     std::string peer_released();           ///< after a release: whether the peer window ended (see dm_note)
@@ -530,6 +539,7 @@ private:
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
     float* row_bias_device_ = nullptr;   ///< resample_row's bias
+    uint32_t* row_mask_device_ = nullptr; ///< resample_row's allow bitmask
     float* lp_buf_ = nullptr;            ///< row_logprobs: its scratch, kLogprobStride floats a row, then the picks
     size_t lp_cap_ = 0;                  ///< its rows
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
@@ -574,7 +584,7 @@ private:
     int max_t_ = 0;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
-    int32_t last_tokens_[8] = {};
+    int32_t last_tokens_[64] = {};
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
@@ -623,6 +633,8 @@ private:
     uint32_t* h_flagB_ = nullptr; uint32_t* m_flagB_ = nullptr;  // the PCIe share's DMA copies have landed
     std::function<void()> post_launch_;
     std::function<void()> served_hook_;
+    cudaEvent_t df_taps_ev_ = nullptr;
+    std::function<void()> taps_hook_;
     cudaEvent_t fence_ev_ = nullptr;      // dm_fence
     bool landed_glue_ = true;             // every device-planned layer captured so far ran dec_moe_glue
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
@@ -685,6 +697,7 @@ private:
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
     float* tail_snap_ = nullptr;                              // per QSA layer
     int32_t* sel_ = nullptr;
+    uint8_t* topk_part_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
     int32_t* plan_ = nullptr;                                     // device copy of the plan block
@@ -758,6 +771,7 @@ private:
     float *ple_key_ = nullptr, *ple_val_ = nullptr;   // the PLE key / value projections: T * HC * N, T * N
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+    uint64_t topk_part_bytes_ = 0;
 };
 
 /// The loaded hc8 table (model_file.hpp) has a copy of `name` of this shape.

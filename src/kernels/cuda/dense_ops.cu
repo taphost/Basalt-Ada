@@ -110,6 +110,17 @@ __global__ void swiglu_scaled_kernel(const float* g, const float* u, const float
     h[i] = gv / (1.0f + expf(-gv)) * uv;
 }
 
+// swiglu_scaled_kernel without scales, its rows as bf16 (bitwise swiglu_scaled then window_gemm's pack)
+__global__ void swiglu_bf16_kernel(const float* g, const float* u, uint16_t* h, int64_t rows, int64_t width, int64_t ld) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * width) return;
+    const int64_t r = i / width, c = i % width;
+    const float gv = g[r * ld + c] * 1.0f, uv = u[r * ld + c] * 1.0f;
+    h[i] = __bfloat16_as_ushort(__float2bfloat16_rn(gv / (1.0f + expf(-gv)) * uv));
+}
+
 // y[t][n] = sum_k x[t][k] w[n][k], x fp32, w BF16, on tf32 tensor cores (mma m16n8k8): a warp per 16 rows x 48 outputs.
 // x is split into two tf32 terms (hi + lo: about fp32's precision; BF16 weights are exact in tf32), fp32 accumulation.  In each 8-value step thread c's k-slots c and
 // c + 4 take values 2c and 2c + 1, so its loads are contiguous pairs (the sum is the same dot product).
@@ -587,8 +598,11 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     }
 }
 
+// Mode 0: out = the convolution; 1: out += it (bitwise add_scaled after mode 0); 2: its bf16 rows into out16
+// (bitwise window_gemm's pack after mode 0)
+template <int Mode>
 __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base, float* out,
-                                 int64_t T, int64_t H, int group) {
+                                 uint16_t* out16, int64_t T, int64_t H, int group, int block_T) {
     pdl_launch_dependents();
     pdl_wait();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -597,8 +611,10 @@ __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dy
     const int64_t groups = H / group;
     const float* dr = dyn + t * ld_dyn;
     float acc = (base[c] + dr[c / group]) * x[i];
-    if (t > 0) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
-    out[i] = acc;
+    if (t > 0 && (block_T <= 0 || (t % block_T) != 0)) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
+    if constexpr (Mode == 0) out[i] = acc;
+    else if constexpr (Mode == 1) out[i] += acc;
+    else out16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(acc));
 }
 
 // candidate k's score at position p: its log probability plus the selector's dot v (0 without a predecessor)
@@ -894,6 +910,13 @@ void swiglu_scaled(const float* g, const float* u, const float* sg, const float*
     check("swiglu_scaled");
 }
 
+void swiglu_bf16(const float* g, const float* u, void* h, int64_t rows, int64_t width, int64_t ld_gu, void* stream) {
+    if (rows <= 0) return;
+    launch_pdl(swiglu_bf16_kernel, blocks_for(rows * width), dim3(256), 0, (cudaStream_t) stream, g, u, (uint16_t*) h, rows,
+               width, ld_gu);
+    check("swiglu_bf16");
+}
+
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles) {
     if (T <= 0) return;
     if (K % 8 != 0) { basalt::log::error("basalt", "bf16_rows_dot: K %lld", (long long) K); std::exit(1); }
@@ -1030,10 +1053,27 @@ void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint1
 }
 
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
-               int group, void* stream) {
+               int group, void* stream, int block_T) {
     if (T <= 0) return;
-    launch_pdl(dyn_conv2_kernel, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out, T, H, group);
+    launch_pdl(dyn_conv2_kernel<0>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out,
+               (uint16_t*) nullptr, T, H, group, block_T);
     check("dyn_conv2");
+}
+
+void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
+                   int group, void* stream, int block_T) {
+    if (T <= 0) return;
+    launch_pdl(dyn_conv2_kernel<1>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out,
+               (uint16_t*) nullptr, T, H, group, block_T);
+    check("dyn_conv2_add");
+}
+
+void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, void* out, int64_t T, int64_t H,
+                    int group, void* stream, int block_T) {
+    if (T <= 0) return;
+    launch_pdl(dyn_conv2_kernel<2>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base,
+               (float*) nullptr, (uint16_t*) out, T, H, group, block_T);
+    check("dyn_conv2_bf16");
 }
 
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,

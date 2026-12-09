@@ -20,6 +20,7 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
@@ -70,6 +71,7 @@ Verifier::~Verifier() {
     if (arena_b_) cudaFree(arena_b_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     if (row_bias_device_) cudaFree(row_bias_device_);
+    if (row_mask_device_) cudaFree(row_mask_device_);
     if (lp_buf_) cudaFree(lp_buf_);
     if (h_commitb_) cudaFreeHost(h_commitb_);
     if (h_segb_) cudaFreeHost(h_segb_);
@@ -99,6 +101,7 @@ Verifier::~Verifier() {
     if (commit_done_) cudaEventDestroy(commit_done_);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
+    if (df_taps_ev_) cudaEventDestroy(df_taps_ev_);
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_};
@@ -106,11 +109,26 @@ Verifier::~Verifier() {
         if (h) cudaFreeHost(h);
 }
 
+cudaEvent_t Verifier::df_taps_event() const {
+    return (lb_ == 0 && next_ == nullptr && (dm_ == nullptr || dm_->pdev < 0)) ? df_taps_ev_ : nullptr;
+}
+
 void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, const SessionState& ss, int max_t) {
     n_vocab_ = n_vocab;
     const basalt::kernels::QsaShapes s = shapes_of(g);
     cap_ = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     max_blocks_ = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    // On non-cluster GPUs (cc < 9.0, e.g. Ada sm_89), qsa_block_topk drops from the register kernel to the
+    // 1-CTA 6-pass wide kernel above TK_T * TK_PER = 33,792 blocks (~135K cells). Partitioned top-k reads scores
+    // once across SMs and is CUDA-graph capturable; keep 0 bytes below that threshold and on sm_90+.
+    constexpr int64_t kDecodeTopkPartMinBlocks = 33792;
+    int dev = 0, cc_major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) cc_major = 0;
+    topk_part_bytes_ = (cc_major > 0 && cc_major < 9 && max_blocks_ > kDecodeTopkPartMinBlocks &&
+                        s.idx_block == 4 && s.idx_top_k == 2048)
+                           ? basalt::kernels::qsa_block_topk_part_scratch_bytes(max_t, max_blocks_)
+                           : 0;
     attn_scratch_floats_ = (int64_t) basalt::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     const int64_t cap = (int64_t) max_t * ss.k;
     const int64_t i32 = 4 + (cap + 1) + cap + cap;
@@ -147,6 +165,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
     idx_raw_L_ = b.take<float>(nQ * T * ID); qidx_ = b.take<float>(T * IQ * ID);
     scores_ = b.take<float>(T * (uint64_t) max_blocks_); sel_ = b.take<int32_t>(T * (uint64_t) cap_);
+    topk_part_ = topk_part_bytes_ > 0 ? b.take<uint8_t>(topk_part_bytes_) : nullptr;
     attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
     attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
     tail_snap_ = b.take<float>(nQ * TS);
@@ -224,7 +243,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     max_t_ = max_t;
     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
     sampling_.temperature = 0.0f;
-    if (max_t < 2 || max_t > basalt::kernels::kVerifyMaxT || max_t > basalt::kernels::cpu::MAXT) {
+    if (max_t < 2 || max_t > basalt::kernels::kVerifyMaxT) {
         err = "verify: the window must hold 2.." + std::to_string(basalt::kernels::kVerifyMaxT) + " tokens";
         return false;
     }
@@ -371,7 +390,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     *(volatile uint32_t*) h_pend_ = 0;
     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
+        cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming) != cudaSuccess) {
         err = "verify: event create failed";
         return false;
     }

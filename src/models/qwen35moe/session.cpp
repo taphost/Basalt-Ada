@@ -1981,6 +1981,21 @@ bool Qwen35MoeSession::upload_logit_bias(float*& dst_dev, const float* host_bias
     return true;
 }
 
+bool Qwen35MoeSession::upload_allow_mask(uint32_t*& dst_dev, const uint32_t* host_mask, std::string& err) {
+    const core::OnDevice dev_guard(model_.device());
+    const size_t bytes = (((size_t) model_.geo().n_vocab + 31u) / 32u) * sizeof(uint32_t);
+    if (!dst_dev) {
+        dst_dev = reinterpret_cast<uint32_t*>(dev_alloc(bytes, err, "allow_mask"));
+        if (!dst_dev) return false;
+    }
+    if (const cudaError_t ce = cudaMemcpyAsync(dst_dev, host_mask, bytes, cudaMemcpyHostToDevice, stream_);
+        ce != cudaSuccess) {
+        err = std::string("qwen35moe: allow_mask H2D failed: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
+
 model::Result Qwen35MoeSession::set_logit_bias(const float* bias) {
     logit_bias_on_ = (bias != nullptr);
     if (!logit_bias_on_) return {};
@@ -1989,18 +2004,23 @@ model::Result Qwen35MoeSession::set_logit_bias(const float* bias) {
     return {};
 }
 
-model::Result Qwen35MoeSession::resample_row(int row, const float* bias, int32_t& token) {
+model::Result Qwen35MoeSession::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     if (row < 0 || row >= last_win_rows_) {
         return {model::Status::Error, "qwen35moe: resample_row out of range"};
     }
     const core::OnDevice dev_guard(model_.device());
     const Geometry& g = model_.geo();
+    if (allow_mask) {
+        std::string err;
+        if (!upload_allow_mask(allow_mask_dev_, allow_mask, err)) return {model::Status::Error, err};
+    }
     if (bias) {
         std::string err;
         if (!upload_logit_bias(mask_bias_dev_, bias, err)) return {model::Status::Error, err};
     }
     kernels::SamplerParams sp = last_sampling_;
-    sp.logit_bias = bias ? mask_bias_dev_ : nullptr;
+    sp.logit_bias = bias ? mask_bias_dev_ : (logit_bias_on_ ? logit_bias_dev_ : nullptr);
+    sp.allow_mask = allow_mask ? allow_mask_dev_ : nullptr;
     sp.counter += (uint64_t) row;
     sp.n_drawn = 0;
     const int32_t* hist_ptr =

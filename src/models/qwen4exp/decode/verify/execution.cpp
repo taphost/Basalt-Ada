@@ -88,7 +88,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     using namespace basalt::kernels;
     const OnDevice on_device(device_);
     last_batch_ = false;
-    if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
+    if (T < 1 || T > solo_max_t()) { err = "verify: window size out of range"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
     const ModelGeometry& g = *g_;
@@ -103,7 +103,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (!staged_) stage_inputs(T, tokens, pos0);
     staged_ = false;
     const bool do_ple = ss.ple.ready() && ple_stage();
-    fl_.ple_rows.resize((size_t) kVerifyMaxT * PLE_N_HEADS);
+    fl_.ple_rows.resize((size_t) kVerifySegMaxT * PLE_N_HEADS);
     uint32_t* const ple_rows = fl_.ple_rows.data();
     if (do_ple) {
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -168,6 +168,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
     }
     (void) cudaStreamQuery(cs_);
+    if (taps_hook_) { auto f = std::move(taps_hook_); taps_hook_ = nullptr; f(); }
     if (post_launch_) { auto f = std::move(post_launch_); post_launch_ = nullptr; f(); }
     gm.mark(15);
     fl_.T = T;
@@ -302,7 +303,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
             w.layer = (int) next_l;
-            w.n_tok = std::min(n, (int) kVerifyMaxT);
+            w.n_tok = std::min(n, dm_rows());
             w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
             w.res0 = dm_->shadow0.data() + (size_t) next_l * g.n_expert;
             w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) next_l * g.n_expert : nullptr;

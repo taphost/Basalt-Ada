@@ -7,6 +7,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_mma.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 
 #include <cuda_bf16.h>
@@ -357,6 +358,111 @@ void parity_q8(int64_t rows, int64_t K) {
     cudaFree(d_blk); cudaFree(d_pl); cudaFree(d_x); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
 }
 
+void parity_q8mma(bool bench) {
+    namespace q8m = basalt::kernels::q8mma;
+    struct Shape { const char* name; q8m::Table tab; int64_t K; int mult; int64_t rows[3]; int n; };
+    const Shape shapes[] = {
+        {"attn_conv 512x2048",    q8m::Table::Split,      2048, 2, {512, 0, 0},       1},
+        {"qkv 4096+512+512x2048", q8m::Table::Split,      2048, 1, {4096, 512, 512},  3},
+        {"attn_out 2048x4096",    q8m::Table::Projection, 4096, 1, {2048, 0, 0},      1},
+        {"gate+up 6144+6144x2048",q8m::Table::SwiGLU,     2048, 1, {6144, 6144, 0},   2},
+        {"ffn_down 2048x6144",    q8m::Table::Projection, 6144, 1, {2048, 0, 0},      1},
+    };
+    const int T = 8;
+    std::normal_distribution<float> nd;
+    double sum_wg_us = 0.0, sum_q8_us = 0.0;
+    for (const Shape& sh : shapes) {
+        if (!q8m::takes(sh.tab, sh.K, T)) {
+            std::printf("q8mma %-24s skipped (takes=false)\n", sh.name);
+            continue;
+        }
+        std::vector<uint8_t*> d_pl(sh.n, nullptr);
+        std::vector<float*> d_yw(sh.n, nullptr), d_yq(sh.n, nullptr);
+        wg::Call c;
+        c.fmt = wg::Format::Q8;
+        c.K = sh.K;
+        c.n = sh.n;
+        q8m::Seg segs[q8m::kMaxSegs];
+        for (int s = 0; s < sh.n; ++s) {
+            const int64_t rows = sh.rows[s];
+            std::vector<uint8_t> blk((size_t) rows * sh.K / 32 * 34);
+            for (size_t b = 0; b < blk.size() / 34; ++b) {
+                const __half d = __float2half(0.01f * (1.0f + 0.5f * nd(rng)));
+                std::memcpy(&blk[b * 34], &d, 2);
+                for (int k = 0; k < 32; ++k) blk[b * 34 + 2 + k] = (uint8_t) (int8_t) (rng() % 255 - 127);
+            }
+            uint8_t* d_blk = up(blk);
+            cudaMalloc(&d_pl[s], blk.size());
+            wg::q8_planes(d_blk, rows, sh.K, d_pl[s], nullptr);
+            cudaFree(d_blk);
+            cudaMalloc(&d_yw[s], (size_t) T * rows * 4);
+            cudaMalloc(&d_yq[s], (size_t) T * rows * 4);
+            c.m[s] = {d_pl[s], rows, nullptr, d_yw[s], rows};
+            segs[s] = {d_pl[s], d_pl[s] + rows * sh.K, (int) rows, d_yq[s], rows};
+        }
+        const auto x = make_x(sh.K);
+        float* d_x = up(x);
+        void* act = nullptr;
+        cudaMalloc(&act, wg::act_bytes(sh.K));
+        wg::pack(d_x, sh.K, sh.K, T, act, nullptr);
+        need(c);
+        wg::gemm(c, act, T, ws, nullptr);
+        q8m::run(sh.tab, segs, sh.n, sh.K, static_cast<const uint16_t*>(act), T, nullptr);
+        cudaDeviceSynchronize();
+        double worst_rel = 0.0;
+        for (int s = 0; s < sh.n; ++s) {
+            const int64_t rows = sh.rows[s];
+            const auto yw = down(d_yw[s], (size_t) T * rows);
+            const auto yq = down(d_yq[s], (size_t) T * rows);
+            double max_abs = 0.0, scale_y = 0.0;
+            for (size_t i = 0; i < yw.size(); ++i) {
+                max_abs = std::max(max_abs, (double) std::fabs(yw[i] - yq[i]));
+                scale_y = std::max(scale_y, (double) std::fabs(yw[i]));
+            }
+            worst_rel = std::max(worst_rel, max_abs / std::max(scale_y, 1e-6));
+        }
+        const bool ok = worst_rel < 2e-2;
+        if (!ok) ++fails;
+        if (bench) {
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0);
+            cudaEventCreate(&e1);
+            for (int i = 0; i < 50; ++i) wg::gemm(c, act, T, ws, nullptr);
+            cudaEventRecord(e0);
+            for (int i = 0; i < 500; ++i) wg::gemm(c, act, T, ws, nullptr);
+            cudaEventRecord(e1);
+            cudaEventSynchronize(e1);
+            float ms_w = 0.0f;
+            cudaEventElapsedTime(&ms_w, e0, e1);
+            for (int i = 0; i < 50; ++i) q8m::run(sh.tab, segs, sh.n, sh.K, static_cast<const uint16_t*>(act), T, nullptr);
+            cudaEventRecord(e0);
+            for (int i = 0; i < 500; ++i) q8m::run(sh.tab, segs, sh.n, sh.K, static_cast<const uint16_t*>(act), T, nullptr);
+            cudaEventRecord(e1);
+            cudaEventSynchronize(e1);
+            float ms_q = 0.0f;
+            cudaEventElapsedTime(&ms_q, e0, e1);
+            const double us_w = 1000.0 * ms_w / 500.0;
+            const double us_q = 1000.0 * ms_q / 500.0;
+            sum_wg_us += sh.mult * us_w;
+            sum_q8_us += sh.mult * us_q;
+            std::printf("q8mma %-24s rel %.4g%s | wgemm %6.2f us vs q8mma %6.2f us (%.2fx)\n",
+                        sh.name, worst_rel, ok ? "" : " FAIL", us_w, us_q, us_w / std::max(us_q, 1e-6));
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+        } else {
+            std::printf("q8mma %-24s rel %.4g%s\n", sh.name, worst_rel, ok ? "" : " FAIL");
+        }
+        for (int s = 0; s < sh.n; ++s) { cudaFree(d_pl[s]); cudaFree(d_yw[s]); cudaFree(d_yq[s]); }
+        cudaFree(d_x);
+        cudaFree(act);
+    }
+    if (bench) {
+        std::printf("q8mma 5-layer draft GEMM sum (T=%d): wgemm %.1f us vs q8mma %.1f us (delta %+.1f us, %.2fx)\n",
+                    T, 5.0 * sum_wg_us, 5.0 * sum_q8_us, 5.0 * (sum_wg_us - sum_q8_us),
+                    sum_wg_us / std::max(sum_q8_us, 1e-6));
+    }
+}
+
 // q, k, v as one call: each matrix against the reference
 void parity_multi() {
     const int64_t K = 5120;
@@ -585,6 +691,10 @@ void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool 
 int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
+    if (argc > 1 && std::strcmp(argv[1], "--q8mma") == 0) {
+        parity_q8mma(true);
+        return fails ? 1 : 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         for (const Shape& sh : kShapes) bench_call(sh.name, sh.fmt, sh.rows, sh.K, false);
         bench_call("FP4 gate+up SwiGLU", wg::Format::Nvfp4, 17408, 5120, true);
@@ -598,6 +708,7 @@ int main(int argc, char** argv) {
     parity_multi();
     parity_row_scales(8192, 5120);
     parity_q8(5120, 5120);
+    parity_q8mma(false);
     parity_packs();
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;

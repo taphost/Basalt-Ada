@@ -1181,7 +1181,7 @@ bool dense_tc_type_on(int t) noexcept {
 #endif
 }
 
-void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+static void dense_tc_tile(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
 #if BASALT_CUDA_CC >= 80
     if (!dense_tc_supported(type, n_in, n_out, w) || ncols < 1 || ncols > kMaxCols || n_out < 1 || ((uintptr_t) w & 3) != 0 ||
         ((uintptr_t) x & 3) != 0) {
@@ -1211,6 +1211,13 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
 #endif
 }
 
+void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+    const size_t xrow = (size_t) (n_in / 32) * 36;
+    for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kMaxCols)
+        dense_tc_tile(type, w, (const uint8_t*) x + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in, n_out,
+                      std::min(kMaxCols, ncols - c0), stream);
+}
+
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
 #if BASALT_CUDA_CC >= 80
     auto ok = [&](int t) { return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8; };
@@ -1223,8 +1230,8 @@ bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
 #endif
 }
 
-void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
-                   const void* x_q8_1, int n_in, int ncols, void* stream) {
+static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
+                               const void* x_q8_1, int n_in, int ncols, void* stream) {
 #if BASALT_CUDA_CC >= 80
     if (!dense_tc_pair_supported(t0, t1, n_in) || ncols < 1 || ncols > kMaxCols || n_out0 < 1 || n_out1 < 1 ||
         ((uintptr_t) w0 & 15) != 0 || ((uintptr_t) w1 & 15) != 0 || ((uintptr_t) x_q8_1 & 3) != 0) {
@@ -1275,6 +1282,14 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
     basalt::log::error("basalt", "dense_tc_pair: not supported on this CUDA architecture");
     std::exit(1);
 #endif
+}
+
+void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
+                   const void* x_q8_1, int n_in, int ncols, void* stream) {
+    const size_t xrow = (size_t) (n_in / 32) * 36;
+    for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kMaxCols)
+        dense_tc_pair_tile(t0, w0, y0 + (size_t) c0 * n_out0, n_out0, t1, w1, y1 + (size_t) c0 * n_out1, n_out1,
+                           (const uint8_t*) x_q8_1 + (size_t) c0 * xrow, n_in, std::min(kMaxCols, ncols - c0), stream);
 }
 
 void dense_tc_l2_prefetch(const void* w, size_t bytes, void* stream) {

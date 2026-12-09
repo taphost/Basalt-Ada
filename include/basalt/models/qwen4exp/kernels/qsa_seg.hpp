@@ -40,6 +40,7 @@ struct QsaSegSlot {
     uint16_t *k_pool = nullptr, *v_pool = nullptr;   ///< FP16 pools, or null
     int8_t *k_q = nullptr, *v_q = nullptr;            ///< INT8 codes
     uint16_t *k_scale = nullptr, *v_scale = nullptr;
+    uint8_t *k_q4 = nullptr, *v_q4 = nullptr;         ///< Q4_0 codes
     int32_t* page_table = nullptr;
     KvHostPools host;                                 ///< the host copy; all null when resident
     KvStreamMap map;                                  ///< a streamed slot's residency map; null `ctl` when resident
@@ -51,6 +52,7 @@ struct QsaSegSlot {
     QSA_SEG_HD QsaAttnPools pools() const {
         QsaAttnPools p;
         p.k_pool = k_pool; p.v_pool = v_pool; p.k_q = k_q; p.v_q = v_q; p.k_scale = k_scale; p.v_scale = v_scale;
+        p.k_q4 = k_q4; p.v_q4 = v_q4;
         p.page_table = page_table;
         return p;
     }
@@ -91,10 +93,13 @@ void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_
 void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
                            const QsaShapes& s, void* stream, bool int8 = true);
 
-/// qsa_dec_attn over rows of different sequences (INT8 pools when `int8`, else FP16). Same outputs and scratch.
-void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int32_t* ids, const int32_t* steps,
+/// qsa_dec_attn over rows of different sequences: `mode` is 0 FP16, 1 INT8, 5 Q4_0;
+/// rotate_out un-turns each head's output before the gate for mode 5 (q4_0), so the merge can gate and
+/// write the q8_1 rows there too. Same outputs and scratch.
+void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int mode, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
-                      const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr);
+                      const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr,
+                      bool rotate_out = false);
 
 struct QsaSegCommitLayer {
     const QsaSegSlot* slots = nullptr;   ///< this layer's slots

@@ -53,6 +53,14 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
 /// The same ids.
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);
+/// Scratch bytes needed by qsa_block_topk_part for `nq` queries up to `max_blocks` blocks (0 within one 4096-block partition).
+uint64_t qsa_block_topk_part_scratch_bytes(int64_t nq, int64_t max_blocks);
+/// Partitioned multi-CTA radix top-k select (adapted from NInfer; qsa_topk_part.cu): identical ids to qsa_block_topk
+/// at every depth. Each 4096-block partition keeps its K best, then merges 16 lists per CTA across as many levels as
+/// needed. A smaller scratch runs slices of queries at a time; returns false if unsupported or scratch cannot hold 1 query.
+bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                         const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes, void* stream,
+                         int64_t active_blocks = -1);
 
 /// Two-pass scores for the prompt path (the bound and the rule: qsa_two_pass.hpp): a scores row that qsa_block_topk
 /// turns into the ids of qsa_block_scores_tc's row.  Every block is scored once in single-pass TF32, the blocks whose

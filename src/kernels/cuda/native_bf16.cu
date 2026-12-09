@@ -2,6 +2,7 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 
+#include <algorithm>
 #include <cuda_runtime.h>
 #include <limits>
 #include <stdexcept>
@@ -139,9 +140,17 @@ int mmvf_block_size(int64_t n_in) {
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
-    if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
+    if (n_tok < 1 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
-        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: >=1 rows, even n_in/ldx, aligned pointers");
+    if (n_tok > 8) {
+        for (int r = 0; r < n_tok; r += 8) {
+            const int chunk = std::min(8, n_tok - r);
+            bf16_gemv_fp32_mmvf_multi(x + static_cast<size_t>(r) * ldx, ldx, w,
+                                      y + static_cast<size_t>(r) * ldy, ldy, n_in, n_out, chunk, stream);
+        }
+        return;
+    }
     const cudaStream_t st = (cudaStream_t) stream;
 #define MMVF_M(N) case N: \
     if (n_tok <= 4) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, \

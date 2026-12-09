@@ -73,8 +73,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         for (int64_t m = 0; m < l; ++m) qi += is_qsa_layer(*g_, m) ? 1 : 0;
         for (SessionState* x : slots) {
             const QsaState& st = x->qsa_states[qi];
-            if (st.kv_mode > 1 || st.kv_rot || st.kv_hybrid || st.kv_q4) {
-                err = "verify: batch windows need unrotated FP16 or INT8 K/V, resident or streamed (--kv fp16 or --kv int8)";
+            const bool packed4 = st.kv_q4 && st.kv_rot && st.kv_mode == 0 && !st.kv_hybrid;
+            if ((st.kv_mode > 1 || st.kv_rot || st.kv_hybrid || st.kv_q4) && !packed4) {
+                err = "verify: batch windows need FP16, INT8, or resident Q4_0 K/V (--kv fp16, --kv int8, or resident --kv q4_0)";
                 return false;
             }
             if (st.kv_mode == 1 && st.n_slots < basalt::kernels::kKvStreamMinSlots) {
@@ -121,6 +122,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                 QsaSegSlot& e = hs[(size_t) i];
                 e.k_pool = st.k_pool; e.v_pool = st.v_pool; e.k_q = st.k_q; e.v_q = st.v_q;
                 e.k_scale = st.k_scale; e.v_scale = st.v_scale; e.page_table = st.page_table; e.host = st.host;
+                e.k_q4 = st.k_q4; e.v_q4 = st.v_q4;
                 if (st.kv_mode == 1) e.map = st.map;   // a resident slot keeps the null map the resolve skips
                 e.tail = st.idx_tail; e.dead = st.idx_dead; e.pooled = st.idx_pooled;
                 e.tail_snap = tail_snap_b_ + ((size_t) i * nQ + qi) * TS;
@@ -136,9 +138,6 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
     basalt::log::info("basalt verify", "batch windows of up to %lld sequences (layers [%lld, %lld))%s", (long long) S,
                  (long long) lb_, (long long) le_, batch_stream_ ? ", the slots' K/V streamed from RAM" : "");
-    if (dm_ != nullptr && dm_->stage_src != nullptr)
-        basalt::log::info("basalt verify", "batch windows: a layer with %d+ CPU misses sends a share of them over PCIe to "
-                          "CUDA0", dm_->stage_min);
     return true;
 }
 
@@ -181,7 +180,7 @@ bool Verifier::warm_session(SessionState* s, std::string& err) {
     if (!bind_session(s, err)) return false;
     refresh_ar();
     bool ok = capture_commit(err);
-    for (int T = 1; ok && T <= max_t_; ++T) ok = capture(T, err);
+    for (int T = 1; ok && T <= solo_max_t(); ++T) ok = capture(T, err);
     std::string e2;
     if (!bind_session(home, e2) && ok) { err = e2; return false; }
     return ok;
@@ -189,11 +188,8 @@ bool Verifier::warm_session(SessionState* s, std::string& err) {
 
 bool Verifier::warm_graphs(std::string& err) {
     refresh_ar();
-    for (int T = 1; T <= max_t_; ++T)
+    for (int T = 1; T <= solo_max_t(); ++T)
         if (!capture(T, err)) return false;
-    if (slots_.empty()) return true;
-    for (int R = 1; R <= max_t_; ++R)
-        if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
     return true;
 }
 

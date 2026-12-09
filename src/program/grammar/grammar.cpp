@@ -659,7 +659,7 @@ struct GrammarState::Arena {
     struct MaskEntry {
         uint64_t vocab;
         int32_t set_id;
-        std::vector<uint8_t> mask;
+        std::vector<uint32_t> mask;
         uint64_t used;
     };
     static constexpr size_t kMaskCache = 32;
@@ -1430,7 +1430,7 @@ bool GrammarState::allows(std::string_view bytes, int32_t token_id) const {
     return copy.accept(bytes, token_id);
 }
 
-void GrammarState::walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std::vector<uint8_t>& out) const {
+void GrammarState::walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std::vector<uint32_t>& out) const {
     const size_t n_nodes = v.nodes_.size();
     if (n_nodes <= 1) return;
     Arena& a = *arena_;
@@ -1455,7 +1455,7 @@ void GrammarState::walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std:
     u_stk[0] = u;
     const uint32_t n_cls = a.n_cls;
     const size_t max_flat = a.max_flat_sets;
-    uint8_t* out_data = out.data();
+    uint32_t* out_data = out.data();
     for (uint32_t i = 1; i < n_nodes;) {
         const Vocab::Node& nd = nodes[i];
         const uint32_t d = nd.depth_byte >> 8;
@@ -1500,17 +1500,21 @@ void GrammarState::walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std:
                 continue;
             }
         }
-        for (int32_t t = nd.first_token; t >= 0; t = next_tok[(size_t) t]) out_data[(size_t) t] = 1;
+        for (int32_t t = nd.first_token; t >= 0; t = next_tok[(size_t) t])
+            out_data[(size_t) t >> 5] |= 1u << ((uint32_t) t & 31u);
         set_stk[d] = next_set;
         u_stk[d] = nu;
         ++i;
     }
 }
 
-void GrammarState::fill_mask(const Vocab& vocab, std::vector<uint8_t>& out, bool use_cache) const {
+const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<uint32_t>& scratch, bool use_cache) const {
+    const size_t n = vocab.size();
+    const size_t n_words = bitmask_words(n);
     if (!active_ || !g_) {
-        out.assign(vocab.size(), 1);
-        return;
+        scratch.assign(n_words, ~0u);
+        if ((n & 31u) != 0u) scratch.back() &= (1u << (unsigned) (n & 31u)) - 1u;
+        return scratch.data();
     }
     Arena& a = *arena_;
     use_cache = use_cache && utf8_.n_remain == 0;
@@ -1518,38 +1522,49 @@ void GrammarState::fill_mask(const Vocab& vocab, std::vector<uint8_t>& out, bool
         for (Arena::MaskEntry& m : a.masks) {
             if (m.vocab == vocab.id() && m.set_id == set_id_) {
                 m.used = ++a.tick;
-                out = m.mask;
-                return;
+                return m.mask.data();
             }
         }
     }
-    out.assign(vocab.size(), 0);
-    if (set_id_ != 0) walk(vocab, set_id_, utf8_, out);
+    std::vector<uint32_t>* target = &scratch;
+    if (use_cache) {
+        if (a.masks.size() < Arena::kMaskCache) {
+            a.masks.push_back({vocab.id(), set_id_, {}, ++a.tick});
+            target = &a.masks.back().mask;
+        } else {
+            auto oldest = std::min_element(a.masks.begin(), a.masks.end(),
+                                           [](const Arena::MaskEntry& x, const Arena::MaskEntry& y) { return x.used < y.used; });
+            oldest->vocab = vocab.id();
+            oldest->set_id = set_id_;
+            oldest->used = ++a.tick;
+            target = &oldest->mask;
+        }
+    }
+    std::vector<uint32_t>& dst = *target;
+    dst.assign(n_words, 0u);
+    if (set_id_ != 0) walk(vocab, set_id_, utf8_, dst);
     if (utf8_.n_remain == 0 && set_id_ != 0 && a.set_has_token(set_id_)) {
         for (uint32_t s : a.sets[(size_t) set_id_]) {
             if (s == 0 || !a.is_token(a.nodes[s].elem)) continue;
             const Element& t = a.el(a.nodes[s].elem);
             if (t.type == ElemType::Token) {
-                if (t.value < out.size()) out[t.value] = 1;
+                if (t.value < n) dst[(size_t) t.value >> 5] |= 1u << (unsigned) (t.value & 31u);
             } else {
-                for (size_t id = 0; id < out.size(); ++id) {
-                    if (id != t.value && !vocab.bytes((int32_t) id).empty()) out[id] = 1;
+                for (size_t id = 0; id < n; ++id) {
+                    if (id != t.value && !vocab.bytes((int32_t) id).empty())
+                        dst[id >> 5] |= 1u << (unsigned) (id & 31u);
                 }
             }
         }
     }
-    bool end_ok = accepting();
+    const bool end_ok = accepting();
     for (int32_t e : vocab.end_ids()) {
-        if (e >= 0 && (size_t) e < out.size()) out[(size_t) e] = end_ok ? 1 : 0;
+        if (e < 0 || (size_t) e >= n) continue;
+        const uint32_t bit = 1u << (unsigned) ((uint32_t) e & 31u);
+        if (end_ok) dst[(size_t) e >> 5] |= bit;
+        else dst[(size_t) e >> 5] &= ~bit;
     }
-    if (!use_cache) return;
-    if (a.masks.size() < Arena::kMaskCache) {
-        a.masks.push_back({vocab.id(), set_id_, out, ++a.tick});
-    } else {
-        auto oldest = std::min_element(a.masks.begin(), a.masks.end(),
-                                       [](const Arena::MaskEntry& x, const Arena::MaskEntry& y) { return x.used < y.used; });
-        *oldest = {vocab.id(), set_id_, out, ++a.tick};
-    }
+    return dst.data();
 }
 
 namespace {

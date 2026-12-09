@@ -419,17 +419,28 @@ public:
     // no room in it.
     bool park_current(size_t held, int64_t kept) override {
         ckd_finish();   // a turn checkpoint's state may still be on its way to the host
-        if ((!conversations->enabled() && !disk.enabled()) || !live_ok || live.empty()) return true;
+        if (!live_ok || live.empty()) return true;
         if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
-        int64_t deepest = 0;
-        for (const ConvCheckpoint& c : checks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
-        const bool disk_wants = disk.enabled() && !(kept > 0 && kept >= deepest) && !disk_has(live, live_imgs, checks, cvec_cached);
-        bool to_disk = !conversations->enabled();
-        if (to_disk && !disk_wants) return true;
-        if (!to_disk)
-            if (const size_t dropped = conversations->drop_superseded(live, live_imgs, checks, cvec_cached))
+        if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
+        const bool ram_on = conversations->enabled();
+        if (!ram_on && !disk.enabled()) return park_untiered();
+        const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
+        if (ram_on) {
+            const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached);
+            const size_t dropped = cover
+                ? conversations->refresh_park(*cover, live, live_imgs, checks, cvec_cached)
+                : conversations->drop_superseded(live, live_imgs, checks, cvec_cached);
+            if (dropped)
                 basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
                                   "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
+            if (cover) {
+                if (dropped) report_conversations();
+                return true;
+            }
+        }
+        const bool disk_wants = disk.enabled() && !disk_has(live, live_imgs, checks, cvec_cached);
+        bool to_disk = !ram_on;
+        if (to_disk && !disk_wants) return true;
         const int64_t positions = (int64_t) live.size();
         size_t estimate = session().running_bytes() + session().cells_bytes(positions) +
                           live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
@@ -442,10 +453,60 @@ public:
         if (!admit_parking(estimate, floor, "parking", live.size(), estimate)) return true;
         basalt::core::SavedConversation image;
         if (!capture(image, live, live_imgs, checks, cvec_cached, err)) return false;
-        (void) (to_disk ? disk.put(std::move(image), kDiskQueueCap) : conversations->put(std::move(image), held));
+        if (to_disk) {
+            (void) disk.put(std::move(image), kDiskQueueCap);
+        } else {
+            const size_t bytes = image.bytes();
+            if (conversations->put(std::move(image), held))
+                basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
+                                  live.size(), (double) bytes / 1048576.0,
+                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        }
         report_conversations();
         for (auto& s : conversations->take_spilled())
             if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), kDiskQueueCap);
+        return true;
+    }
+    // With neither tier on, a one-slot server keeps the outgoing conversation in RAM as pool_park keeps an idle slot's:
+    // outside the RAM tier's budget, one at a time, while RAM stays above its floor. The turn after a request on another
+    // prefix then resumes from it instead of reading it again.
+    bool park_untiered() {
+        if (bs.size() > 1) return true;
+        const auto t0 = Clock::now();
+        const int64_t positions = (int64_t) live.size();
+        size_t est = session().running_bytes() + session().cells_bytes(positions) + live.size() * sizeof(int32_t) +
+                     live_imgs.size() * sizeof(ImgKey);
+        for (const ConvCheckpoint& c : checks) est += c.bytes();
+        const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, basalt::platform::ram_reserve());
+        const bool dropped = conversations->drop_untiered_park();
+        if (dropped) basalt::platform::release_free_heap();
+        if (!admit_parking(est, floor, "parking", live.size(), est)) {
+            if (dropped) report_conversations();
+            return true;
+        }
+        basalt::core::SavedConversation image;
+        bool captured = false;
+        try {
+            captured = capture(image, live, live_imgs, checks, cvec_cached, err);
+        } catch (const std::bad_alloc&) {
+            err = "out of memory";
+        }
+        if (!captured) {
+            basalt::log::warn("basalt serve", "conversation cache: untiered parking skipped (%s)", err.c_str());
+            err.clear();
+            if (dropped) report_conversations();
+            return true;
+        }
+        if (!admit_parking(0, floor, "parking (after the capture)", live.size(), image.bytes())) {
+            if (dropped) report_conversations();
+            return true;
+        }
+        const size_t bytes = image.bytes();
+        conversations->put_slot(std::move(image), 1);
+        basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
+                          live.size(), (double) bytes / 1048576.0,
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        report_conversations();
         return true;
     }
     bool copy_from_slot(int, const ConvCheckpoint*, std::string& e) override { e = "this model's slots copy no cells"; return false; }
@@ -795,8 +856,8 @@ public:
         while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
         return a;
     }
-    bool resample_row(int row, int64_t, const std::vector<float>& bias, int32_t& tok, std::string& e) {
-        const basalt::model::Result r = rt_.session().resample_row(row, bias.data(), tok);
+    bool resample_row(int row, int64_t, const uint32_t* allow_mask, size_t, const float* bias, int32_t& tok, std::string& e) {
+        const basalt::model::Result r = rt_.session().resample_row(row, allow_mask, bias, tok);
         if (!r.ok()) e = r.message;
         return r.ok();
     }

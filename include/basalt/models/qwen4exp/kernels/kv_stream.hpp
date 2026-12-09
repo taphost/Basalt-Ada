@@ -41,9 +41,25 @@ struct KvHostPools {
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
 };
 
-/// The KV storage format, for the functions below that move whole blocks (`fmt`): fp16, int8 (+ scales), q4_0.
+/// The KV storage format, for the functions below that move whole blocks (`fmt`): fp16, int8 (+ scales), q4_0, k8v4.
 /// (A bool `int8` argument still reads as kKvF16 / kKvInt8.)
-enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2 };
+enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvHybrid = 3 };
+
+/// Fold a hybrid K8V4 host copy (`k_q`, `k_scale`, `v_q4`) onto the matching K-only and V-only append pointers.
+inline KvHostPools kv_hybrid_k_host(const KvHostPools& h) {
+    KvHostPools o{};
+    o.k_q = h.k_q;
+    o.v_q = h.k_q;
+    o.k_scale = h.k_scale;
+    o.v_scale = h.k_scale;
+    return o;
+}
+inline KvHostPools kv_hybrid_v_host(const KvHostPools& h) {
+    KvHostPools o{};
+    o.k_q4 = h.v_q4;
+    o.v_q4 = h.v_q4;
+    return o;
+}
 
 /// The residency map of a streamed layer, all device memory at fixed addresses (the graphs bake them in).
 struct KvStreamMap {

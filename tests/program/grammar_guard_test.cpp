@@ -53,18 +53,21 @@ static PackVocab load() {
     return pv;
 }
 
-// the refused row's draws: `tokens` are returned in turn (the last repeats); the masks they were drawn under are kept
+// the refused row's draws: `tokens` are returned in turn (the last repeats); the packed bitmasks they were drawn under are kept
 struct Draws {
     std::vector<int32_t> tokens;
-    std::vector<std::vector<float>> masks;
+    std::vector<std::vector<uint32_t>> masks;
     std::vector<float> logits;
     bool fail = false;
     DrawFn draw() {
-        return [this](const std::vector<float>& bias, int32_t& t) {
-            masks.push_back(bias);
+        return [this](const uint32_t* allow_mask, size_t n_words, int32_t& t) {
+            masks.emplace_back(allow_mask, allow_mask + n_words);
             t = tokens[std::min(masks.size(), tokens.size()) - 1];
             return !fail;
         };
+    }
+    bool allows(int32_t id, size_t call = 0) const {
+        return ((masks[call][(size_t) id >> 5] >> (unsigned) ((uint32_t) id & 31u)) & 1u) != 0u;
     }
     LogitsFn read() {
         return [this](std::vector<float>& lg) { lg = logits; return true; };
@@ -107,8 +110,8 @@ int main() {
         Draws d{{0}, {}, {}};
         int32_t tok = -1;
         CHECK(g.redraw(user, d.draw(), d.read(), tok) == Redraw::drawn && tok == 0);
-        CHECK(d.masks.size() == 1 && d.masks[0].size() == pv.vocab->size());
-        CHECK(d.masks[0][0] == 5.0f && std::isinf(d.masks[0][12]) && std::isinf(d.masks[0][8]));
+        CHECK(d.masks.size() == 1 && d.masks[0].size() == GrammarState::bitmask_words(pv.vocab->size()));
+        CHECK(d.allows(0) && !d.allows(12) && !d.allows(8));
         const int32_t rest[] = {2, 3, 4, 1};
         CHECK(g.scan(rest, 4, 0) == -1);
         CHECK(g.misses() == 1 && g.on());
@@ -145,7 +148,7 @@ int main() {
         Draws d{{10}, {}, {}};
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn);
-        CHECK(d.masks[0][10] == 0.0f && std::isinf(d.masks[0][12]));
+        CHECK(d.allows(10) && !d.allows(12));
     }
     {   // a reply of blocks: thinking blocks pass, the grammar holds the answer block, the ends wait for the value
         const PackVocab bv = load_blocks();
@@ -162,7 +165,7 @@ int main() {
         Draws d{{4}, {}, {}};
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 4);
-        CHECK(std::isinf(d.masks[0][9]) && std::isinf(d.masks[0][8]) && std::isinf(d.masks[0][5]) && d.masks[0][4] == 0.0f);
+        CHECK(!d.allows(9) && !d.allows(8) && !d.allows(5) && d.allows(4));
         const int32_t end_early[] = {8};
         CHECK(g.scan(end_early, 1, 0) == 0);
         Draws d2{{1}, {}, {}};
@@ -188,7 +191,7 @@ int main() {
         Draws d{{10}, {}, {}};
         int32_t tok = -1;
         CHECK(h.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn);
-        CHECK(std::isinf(d.masks[0][9]) && d.masks[0][8] == 0.0f && d.masks[0][10] == 0.0f);
+        CHECK(!d.allows(9) && d.allows(8) && d.allows(10));
         // before a header only a header; after it, a tag or the value's first text
         Guard k(bv);
         CHECK(k.begin(jo, nullptr, 0, err));
@@ -196,12 +199,12 @@ int main() {
         CHECK(k.scan(text, 1, 0) == 0);
         Draws d3{{5}, {}, {}};
         CHECK(k.redraw({}, d3.draw(), d3.read(), tok) == Redraw::drawn && tok == 5);
-        CHECK(d3.masks[0][5] == 0.0f && std::isinf(d3.masks[0][0]) && std::isinf(d3.masks[0][6]));
+        CHECK(d3.allows(5) && !d3.allows(0) && !d3.allows(6));
         const int32_t text2[] = {10};
         CHECK(k.scan(text2, 1, 0) == 0);
         Draws d4{{6}, {}, {}};
         CHECK(k.redraw({}, d4.draw(), d4.read(), tok) == Redraw::drawn && tok == 6);
-        CHECK(d4.masks[0][0] == 0.0f && d4.masks[0][6] == 0.0f && d4.masks[0][7] == 0.0f && std::isinf(d4.masks[0][10]));
+        CHECK(d4.allows(0) && d4.allows(6) && d4.allows(7) && !d4.allows(10));
     }
     {   // "think": false: no thinking block; the header takes the answer
         const PackVocab bv = load_blocks();
@@ -225,7 +228,7 @@ int main() {
         Draws d{{7}, {}, {}};
         int32_t tok = -1;
         CHECK(h.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 7);
-        CHECK(std::isinf(d.masks[0][6]) && d.masks[0][5] == 0.0f && d.masks[0][7] == 0.0f);
+        CHECK(!d.allows(6) && d.allows(5) && d.allows(7));
         const int64_t header[] = {5};
         Guard p(bv);   // a prompt that ends with a header: the first token is the block's
         CHECK(p.begin(R"({"kind":"text","think":false})", header, 1, err));
@@ -245,7 +248,7 @@ int main() {
         Draws d{{7}, {}, {}};
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 7);
-        CHECK(d.masks[0][7] == 0.0f && std::isinf(d.masks[0][10]) && std::isinf(d.masks[0][6]));
+        CHECK(d.allows(7) && !d.allows(10) && !d.allows(6));
     }
     {   // "think": false under a lazy tool grammar: free text until a call, the thinking block still refused
         const PackVocab bv = load_blocks();
@@ -292,7 +295,7 @@ int main() {
         Draws d{{3}, {}, {}};
         int32_t tok = -1;
         CHECK(a.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 3);
-        CHECK(d.masks[0][3] == 0.0f && std::isinf(d.masks[0][12]));
+        CHECK(d.allows(3) && !d.allows(12));
         const int32_t na[] = {4, 1};
         CHECK(a.scan(na, 2, 0) == -1);   // the corrected row 3 is what the slot continues from
         const int32_t nb[] = {1};

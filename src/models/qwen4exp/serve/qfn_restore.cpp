@@ -8,9 +8,16 @@ bool QfnRequest::cvec_wanted() const { return basalt::kernels::cvec().loaded() ?
 void QfnRequest::set_cvec() { if (basalt::kernels::cvec().loaded()) basalt::kernels::cvec_set_enabled(want_cvec); }
 void QfnRequest::select_view() { rview = &(runtime_.rviews[(size_t) std::max(slot_b, 0)]); }
 bool QfnRequest::slot_draft_in(int slot) {
-    if (runtime_.batch_spec && !runtime_.mtp.copy_store(slot, runtime_.mtp.main_store(), (int64_t) runtime_.live.size(), runtime_.err)) {
-        runtime_.err.clear();
-        return false;
+    if (runtime_.batch_spec) {
+        if (runtime_.mtp_on && !runtime_.mtp.copy_store(slot, runtime_.mtp.main_store(), (int64_t) runtime_.live.size(), runtime_.err)) {
+            runtime_.err.clear();
+            return false;
+        }
+        if (runtime_.dflash2_on && !runtime_.dflash2.copy_store(slot, runtime_.dflash2.main_store(), (int64_t) runtime_.live.size(),
+                                                                runtime_.main_stream, runtime_.err)) {
+            runtime_.err.clear();
+            return false;
+        }
     }
     return true;
 }
@@ -41,7 +48,11 @@ void QfnRequest::slot_draft_out() {
         // solo session's) until the request ends, unless that store holds slot 0's own cached conversation
         if (runtime_.batch_spec && !runtime_.solo_draft_in0 && runtime_.live_ok && !runtime_.live.empty() &&
             !runtime_.bs[0].cached) {
-            if (runtime_.mtp.copy_store(runtime_.mtp.main_store(), 0, (int64_t) runtime_.live.size(), runtime_.err))
+            if (runtime_.mtp_on && runtime_.mtp.copy_store(runtime_.mtp.main_store(), 0, (int64_t) runtime_.live.size(), runtime_.err))
+                runtime_.solo_draft_in0 = true;
+            else if (runtime_.dflash2_on &&
+                     runtime_.dflash2.copy_store(runtime_.dflash2.main_store(), 0, (int64_t) runtime_.live.size(),
+                                                 runtime_.main_stream, runtime_.err))
                 runtime_.solo_draft_in0 = true;
             runtime_.err.clear();
         }

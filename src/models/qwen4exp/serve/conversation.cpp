@@ -56,27 +56,36 @@ uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeomet
 // own chain), 0 when another conversation takes the session
 bool QfnRuntime::park_current(size_t held, int64_t kept) {
     ckd_finish();
-    if ((!conversations->enabled() && !disk.enabled()) || !live_ok || live.empty()) return true;
+    if (!live_ok || live.empty()) return true;
     // below the token minimum: store nothing, evict nothing
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) {
         basalt::log::info("basalt serve", "conversation cache: %zu tokens below the minimum %d, not parked",
                           live.size(), o.conversation_cache_min_tokens);
         return true;
     }
-    // the disk tier takes the image when there is no RAM tier or it cannot make room, unless the conversation is
-    // short or stored already, or the request goes on from the chain's deepest checkpoint (the same
-    // conversation's next turn: all it drops is the last reply)
-    bool to_disk = !conversations->enabled();
-    int64_t deepest = 0;
-    for (const ConvCheckpoint& c : checks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
-    const bool disk_wants = disk.enabled() && !(kept > 0 && kept >= deepest) &&
-                            !disk_has(live, live_imgs, checks, cvec_cached);
+    if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
+    const bool ram_on = conversations->enabled();
+    const bool untiered = !ram_on && !disk.enabled();
+    if (untiered && bs.size() > 1) return true;
+    if (ram_on) {
+        // before make_room evicts oldest-first, drop copies superseded by this conversation (or refresh an unchanged cover)
+        const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached);
+        const size_t dropped = cover
+            ? conversations->refresh_park(*cover, live, live_imgs, checks, cvec_cached)
+            : conversations->drop_superseded(live, live_imgs, checks, cvec_cached);
+        if (dropped)
+            basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
+                              "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
+        if (cover) {
+            if (dropped) report_conversations();
+            return true;
+        }
+    }
+    bool to_disk = !ram_on && !untiered;
+    const bool disk_wants = disk.enabled() && !disk_has(live, live_imgs, checks, cvec_cached);
     if (to_disk && !disk_wants) return true;
-    // before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold nothing
-    // the outgoing chain does not, apart from the tail this conversation rewrote)
-    if (const size_t dropped = conversations->drop_superseded(live, live_imgs, checks, cvec_cached))
-        basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
-                     "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
+    const bool dropped_untiered = untiered && conversations->drop_untiered_park();
+    if (dropped_untiered) basalt::platform::release_free_heap();
     // A layer split parks one image per stage: the first stage's (with the draft layer's K/V, the drafter
     // runs on CUDA0) and one per later stage (without it).  The checkpoints are moved apart into their
     // stage parts for the capture and put back together whichever way this ends (no running state copied).
@@ -140,17 +149,21 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
     // estimate must stay uncapped: it counts the retained buffers'
     // capacity and directories, and put() charges that same true size -
     // a capped figure would under-evict and overfill the budget.
-    const bool ram_room = !to_disk && conversations->make_room(estimate, held);
-    if (!to_disk && !ram_room && disk_wants) to_disk = true;   // larger than the RAM tier: the disk tier takes it
-    if (to_disk ? disk.queued_bytes() + estimate > kDiskQueueCap : !ram_room) {
-        basalt::log::info("basalt serve", "conversation cache: skip parking (snapshot %zu MiB exceeds available budget)",
-                     estimate >> 20);
-        return true;
+    if (!untiered) {
+        const bool ram_room = !to_disk && conversations->make_room(estimate, held);
+        if (!to_disk && !ram_room && disk_wants) to_disk = true;   // larger than the RAM tier: the disk tier takes it
+        if (to_disk ? disk.queued_bytes() + estimate > kDiskQueueCap : !ram_room) {
+            basalt::log::info("basalt serve", "conversation cache: skip parking (snapshot %zu MiB exceeds available budget)",
+                         estimate >> 20);
+            return true;
+        }
     }
     const auto t0 = Clock::now();
     try {
-        const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024,
-                                                  disk.enabled() ? disk_floor : 0);
+        const uint64_t floor = untiered
+            ? std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, basalt::platform::ram_reserve())
+            : std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024,
+                                 disk.enabled() ? disk_floor : 0);
         const size_t retained = reuse.bytes() + stage_retained;
         const size_t additional = estimate > retained ? estimate - retained : 0;
         if (basalt::core::Admission why; !capture_admit(additional, floor, &why)) {
@@ -159,21 +172,28 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         }
         basalt::core::SavedConversation image;
         size_t reused_bytes = 0;
-        if (draft0 != nullptr && !mtp.snapshot_main(err)) return false;   // a streamed draft ring's own window
+        auto fail_capture = [&]() {
+            if (!untiered) return false;
+            basalt::log::warn("basalt serve", "conversation cache: untiered parking skipped (%s)", err.c_str());
+            err.clear();
+            if (dropped_untiered) report_conversations();
+            return true;
+        };
+        if (draft0 != nullptr && !mtp.snapshot_main(err)) return fail_capture();   // a streamed draft ring's own window
         if (!basalt::core::conversation_snapshot_save(image, view, *rsp, g, draft0, err,
-                std::move(reuse), &reused_bytes)) return false;
+                std::move(reuse), &reused_bytes)) return fail_capture();
         for (size_t k = 0; k < n_st; ++k) {   // the later stages
             auto& st = stages[k];
             const basalt::core::OnDevice on(st->dev);
             if (const cudaError_t ce = cudaDeviceSynchronize(); ce != cudaSuccess) {
                 err = std::string("stage sync failed: ") + cudaGetErrorString(ce);
-                return false;
+                return fail_capture();
             }
             const basalt::core::ConversationView view_k{live, live_imgs, cs.parts[k], cvec_cached};
             basalt::core::SavedConversation part;
             if (!basalt::core::conversation_snapshot_save(part, view_k, st->ss, g, draft_of(k), err,
                     std::move(stage_reuse[k]), &reused_bytes))
-                return false;
+                return fail_capture();
             image.stage_images.push_back(std::move(part));
         }
         if (basalt::core::Admission why; !capture_admit(0, floor, &why)) {
@@ -182,8 +202,14 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         }
         parking_admitted();
         const size_t snapshot_bytes = image.bytes();
-        const bool stored = to_disk ? disk.put(std::move(image), kDiskQueueCap)
-                                    : conversations->put(std::move(image), held);
+        bool stored = false;
+        if (untiered) {
+            conversations->put_slot(std::move(image), 1);
+            stored = true;
+        } else {
+            stored = to_disk ? disk.put(std::move(image), kDiskQueueCap)
+                             : conversations->put(std::move(image), held);
+        }
         basalt::log::info("basalt serve", "conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu%s",
                      stored ? "parked" : "skipped", live.size(),
                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
@@ -303,7 +329,7 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
     for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
         BSlot& sl = bs[(size_t) b];
         if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
-        if (batch_spec && !mtp.copy_store(b, mtp.main_store(), (int64_t) sl.ids.size(), se)) {
+        if (batch_spec && mtp_on && !mtp.copy_store(b, mtp.main_store(), (int64_t) sl.ids.size(), se)) {
             se.clear();
             continue;
         }

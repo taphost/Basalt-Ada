@@ -225,6 +225,33 @@ int main(int argc, char** argv) {
     const unsigned long long frozen = 0x966f4088b1f5f753ull;   // the one-tile kernel's
     std::printf("gqa_window_attn hash: %016llx (bits against the frozen hash: %s)\n", hash, hash == frozen ? "identical" : "DIFFERENT");
     if (hash != frozen) ++fails;
+    {   // out16 (null fp32 out): bitwise float-to-bf16 round-to-nearest-even of fp32 out
+        const Case& lc = cases[sizeof(cases) / sizeof(cases[0]) - 1];
+        const Cache& c = lc.ring ? ring : full;
+        const int64_t hi = lc.pos + BW;
+        const int64_t window = lc.window > 0 ? lc.window : lc.pos + BW;
+        const int64_t lo_all = std::max<int64_t>(0, lc.pos - window + 1);
+        const int64_t scells = std::min<int64_t>(c.cap, hi - lo_all + 64);
+        uint16_t* dout16 = dev<uint16_t>((size_t) BW * NH * HD);
+        basalt::kernels::gqa_window_attn(dq, c.dk, c.dv, NH, NKV, HD, lc.pos, BW, hi, window, c.cap, dscr, scells,
+                                         nullptr, S, lc.block, {}, false, dout16);
+        ck(cudaStreamSynchronize(S), "window attention out16");
+        std::vector<uint16_t> got16((size_t) BW * NH * HD);
+        ck(cudaMemcpy(got16.data(), dout16, got16.size() * 2, cudaMemcpyDeviceToHost), "copy out16");
+        int out16_diff = 0;
+        for (size_t i = 0; i < got16.size(); ++i) {
+            uint32_t u = 0;
+            std::memcpy(&u, &wide[i], 4);
+            const uint16_t ref16 = ((u & 0x7fffffffu) > 0x7f800000u)
+                                       ? (uint16_t) 0x7fc0u
+                                       : (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+            if (got16[i] != ref16) ++out16_diff;
+        }
+        std::printf("gqa_window_attn out16: bitwise fp32->bf16 RNE: %s (%d of %zu differ)\n",
+                    out16_diff ? "NO" : "yes", out16_diff, got16.size());
+        if (out16_diff) ++fails;
+        cudaFree(dout16);
+    }
     // one launch of 64 segments of 5 rows (a batched drafter's blocks at 64 slots, past the 32 segments and 64 rows a
     // launch once took) against each segment alone, bitwise; half in the ring, half in the full cache's windows
     {
@@ -260,6 +287,23 @@ int main(int argc, char** argv) {
         std::printf("gqa_window_attn_segs: %d segments of %d rows in one launch = each alone: %s (%d differ)\n", NSEG, T,
                     seg_diff ? "NO" : "yes", seg_diff);
         if (seg_diff) ++fails;
+        // causal = true across segments (DFlash2 batched block attention)
+        for (int k = 0; k < NSEG; ++k) segs[k].causal = true;
+        basalt::kernels::gqa_window_attn_segs(dsq, NH, NKV, HD, segs, NSEG, sscr, scells, dso, S);
+        ck(cudaStreamSynchronize(S), "causal segments attention");
+        ck(cudaMemcpy(all.data(), dso, all.size() * 4, cudaMemcpyDeviceToHost), "copy causal");
+        int causal_diff = 0;
+        for (int k = 0; k < NSEG; ++k) {
+            const basalt::kernels::GqaWindowSeg& g = segs[k];
+            basalt::kernels::gqa_window_attn(dsq + (size_t) k * T * NH * HD, g.k_cache, g.v_cache, NH, NKV, HD, g.pos0, T, g.hi, g.window,
+                                             g.cap, sscr, scells, done, S, true, {}, true);
+            ck(cudaStreamSynchronize(S), "causal window attention");
+            ck(cudaMemcpy(one.data(), done, one.size() * 4, cudaMemcpyDeviceToHost), "copy causal one");
+            if (std::memcmp(one.data(), &all[(size_t) k * T * NH * HD], one.size() * 4)) ++causal_diff;
+        }
+        std::printf("gqa_window_attn_segs causal: %d segments = each alone: %s (%d differ)\n", NSEG,
+                    causal_diff ? "NO" : "yes", causal_diff);
+        if (causal_diff) ++fails;
         if (bench) {
             cudaEvent_t e0, e1;
             cudaEventCreate(&e0);

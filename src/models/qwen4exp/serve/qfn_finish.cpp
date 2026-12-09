@@ -6,10 +6,12 @@ namespace basalt::models::qwen4exp::serve {
 
 Flow QfnRequest::complete_begin() {
     // the last commit (set_commit_async): the session is complete before anything reads or copies it
-    if (!runtime_.ver.wait_commit(runtime_.err) || (runtime_.pipe_on && !runtime_.ver_b.wait_commit(runtime_.err))) {
+    if (!runtime_.ver.wait_commit(runtime_.err) || (runtime_.pipe_on && !runtime_.ver_b.wait_commit(runtime_.err)) ||
+        (runtime_.dflash2_on && !runtime_.dflash2.join_commit(runtime_.main_stream, runtime_.err))) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    df2_early_committed = false;
     if (runtime_.pipe_on)
         basalt::log::info("basalt serve", "pipelined windows: %lld launched, %lld held", (long long) pair_runs,
                           (long long) pair_holds);
@@ -59,7 +61,16 @@ bool QfnRequest::tiers_settle() {
 
 // the draft layer's cell for the prompt's last token (it pairs with the first generated one)
 bool QfnRequest::admit_draft() {
-    return !runtime_.batch_spec || runtime_.mtp.prefill(runtime_.ver.final_R_all(), &x, 1, p - 1, runtime_.err);
+    if (!runtime_.batch_spec) return true;
+    if (runtime_.dflash2_on) {
+        if (df2_early_committed) {
+            df2_early_committed = false;
+            runtime_.dflash2.note_commit_kept(1, p - 1);
+            return true;
+        }
+        return runtime_.dflash2.commit_verify(1, p - 1, runtime_.main_stream, runtime_.err);
+    }
+    return !runtime_.mtp_on || runtime_.mtp.prefill(runtime_.ver.final_R_all(), &x, 1, p - 1, runtime_.err);
 }
 
 void QfnRequest::slot_state_back(int slot) {
@@ -70,7 +81,11 @@ void QfnRequest::slot_state_back(int slot) {
 }
 
 bool QfnRequest::slot_draft_keep(int slot) {
-    return !runtime_.batch_spec || runtime_.mtp.copy_store(runtime_.mtp.main_store(), slot, (int64_t) runtime_.live.size(), runtime_.err);
+    if (!runtime_.batch_spec) return true;
+    if (runtime_.dflash2_on)
+        return runtime_.dflash2.copy_store(runtime_.dflash2.main_store(), slot, (int64_t) runtime_.live.size(),
+                                           runtime_.main_stream, runtime_.err);
+    return !runtime_.mtp_on || runtime_.mtp.copy_store(runtime_.mtp.main_store(), slot, (int64_t) runtime_.live.size(), runtime_.err);
 }
 
 void QfnRequest::slot_set_sampling(int slot) {

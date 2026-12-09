@@ -14,14 +14,26 @@
 // Everything that varies per window (token ids, `n_keep`) is read from DEVICE memory so the kernels can be captured.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 #include "basalt/kernels/gdn_window.hpp"
 
 namespace basalt::kernels {
 
-inline constexpr int kVerifyMaxT = 8;   // Flash-Next's verify window (at most kDecMaxT)
-static_assert(kVerifyMaxT <= kDecMaxT, "the verify window fits the GDN window kernels");
+inline constexpr int kVerifyMaxT = 64;         // max rows of one batch window
+inline constexpr int kVerifySegMaxT = 8;       // max rows of one solo window or batch segment
+inline constexpr int kVerifyDmMaxT = 12;       // max rows of peer device-planned MoE tail (top-10)
+inline constexpr int kVerifyDmMaxRows = 32;    // max rows of single-card device-planned MoE tail (kDmCap / 8)
+inline constexpr int kVerifyHostMaxT = 64;     // max rows of host-planned batch window
+inline constexpr int kGroupMaxEntries = 8;     // max entries per s2_expert_grouped group
+static_assert(kVerifySegMaxT <= kDecMaxT, "a segment fits the GDN window kernels");
+inline int verify_window_rows(int slots, int spec) {
+    const int per = spec > 0 ? spec : 1;
+    const int r = slots > 0 ? std::min(kVerifyMaxT, slots * per) : 0;
+    const int base = spec > 2 ? spec : 2;
+    return r > base ? r : base;
+}
 
 /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
 /// `history` is NOT written.  Bitwise `fused_gdn_conv_l2` per token.
@@ -49,6 +61,7 @@ void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, i
 /// `pf` (or null): what the launch also reads into L2 for the next layer while the layer it runs beside waits for a
 /// tier: once *stop holds stop_value with bit 31 (the combine waits for the CPU pool) or bit 30 (for the peers' rows)
 /// and while it still does, if the layer has entries off CUDA0 at all (ids against ptab, that layer's CUDA0 blob table).
+/// The launch waits a bounded time for the combine to start that wait; past it, it reads nothing ahead.
 // record_window fills up to six projections, the FFN read's three 8-bit copies and two router rows; it warns once
 // when a layer has more ranges than this
 constexpr int kLazyPfRanges = 12;

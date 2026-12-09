@@ -60,7 +60,15 @@ __host__ __device__ Runs runs_fp16(const QsaAttnPools& slots, const KvHostPools&
 Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
     const int rows = (int) (s.n_head_kv * s.page_size);
     Runs r{};
-    if (fmt == kKvQ4) {
+    if (fmt == kKvHybrid) {
+        const int codes = rows * (int) s.head_dim;
+        const int scales = rows * (int) (s.head_dim / KV_Q8_GROUP) * 2;
+        const int q4 = rows * (int) kv_q4_bytes_per_head((int) s.head_dim);
+        r.src[0] = (const uint8_t*) host.k_q;     r.dst[0] = (uint8_t*) slots.k_q;     r.len[0] = codes;
+        r.src[1] = (const uint8_t*) host.k_scale; r.dst[1] = (uint8_t*) slots.k_scale; r.len[1] = scales;
+        r.src[2] = (const uint8_t*) host.v_q4;    r.dst[2] = (uint8_t*) slots.v_q4;    r.len[2] = q4;
+        r.n = 3;
+    } else if (fmt == kKvQ4) {
         const int bytes = rows * (int) kv_q4_bytes_per_head((int) s.head_dim);
         r.src[0] = (const uint8_t*) host.k_q4; r.dst[0] = (uint8_t*) slots.k_q4; r.len[0] = bytes;
         r.src[1] = (const uint8_t*) host.v_q4; r.dst[1] = (uint8_t*) slots.v_q4; r.len[1] = bytes;
@@ -241,6 +249,9 @@ __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slot
 
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
     const uint64_t rows = (uint64_t) (s.n_head_kv * s.page_size);
+    if (fmt == kKvHybrid)
+        return rows * ((uint64_t) s.head_dim + (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 +
+                       kv_q4_bytes_per_head((int) s.head_dim));
     if (fmt == kKvQ4) return rows * kv_q4_bytes_per_head((int) s.head_dim) * 2;
     return fmt == kKvInt8 ? rows * (uint64_t) s.head_dim * 2 + rows * (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 * 2
                 : rows * (uint64_t) s.head_dim * 2 * 2;
@@ -259,6 +270,13 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
         basalt::log::error("basalt", "kv_stream: a block's scale run must be a multiple of 16 bytes");
         std::exit(1);
     }
+    const Runs r = runs_of(slots, host, fmt, s);
+    for (int a = 0; a < r.n; ++a) {
+        if (r.len[a] % 16 != 0) {
+            basalt::log::error("basalt", "kv_stream: a block's run (%d B) must be a multiple of 16 bytes", r.len[a]);
+            std::exit(1);
+        }
+    }
     // one sweep step looks at RT consecutive slots `(hand + thread) % n_slots`; with fewer slots than RT two
     // threads see the same slot and may both take it for two different misses.  The engine never streams with fewer
     // than qsa_kv_resident_min() / page_size = 5,120 slots, so this is a guard, not a limit.
@@ -269,7 +287,7 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
-    copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+    copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, r);
     check("copy");
 }
 

@@ -57,7 +57,12 @@ struct Pools {   // one K/V pool set of `pages` pages
     k::KvHostPools p;   // reused as a plain pointer bundle
     void alloc(int64_t pages, const k::QsaShapes& s, int fmt, bool host) {
         const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
-        if (fmt == k::kKvQ4) {
+        if (fmt == k::kKvHybrid) {
+            p.k_q = host ? halloc<int8_t>(rows * s.head_dim) : dalloc<int8_t>(rows * s.head_dim);
+            p.k_scale = host ? halloc<uint16_t>(rows * 4) : dalloc<uint16_t>(rows * 4);
+            const size_t qb = rows * k::kv_q4_bytes_per_head((int) s.head_dim);
+            p.v_q4 = host ? halloc<uint8_t>(qb) : dalloc<uint8_t>(qb);
+        } else if (fmt == k::kKvQ4) {
             const size_t b = rows * k::kv_q4_bytes_per_head((int) s.head_dim);
             p.k_q4 = host ? halloc<uint8_t>(b) : dalloc<uint8_t>(b);
             p.v_q4 = host ? halloc<uint8_t>(b) : dalloc<uint8_t>(b);
@@ -81,7 +86,13 @@ struct Pools {   // one K/V pool set of `pages` pages
 
 void append(const Pools& pl, const int32_t* table, const int32_t* step, const float* kc, const float* vc,
             const k::QsaShapes& s, int fmt, const k::KvHostPools* host) {
-    if (fmt == k::kKvQ4) k::kv_append_q4_step(pl.p.k_q4, pl.p.v_q4, table, step, kc, vc, s, nullptr, host);
+    if (fmt == k::kKvHybrid) {
+        const k::KvHostPools hk = host ? k::kv_hybrid_k_host(*host) : k::KvHostPools{};
+        const k::KvHostPools hv = host ? k::kv_hybrid_v_host(*host) : k::KvHostPools{};
+        k::kv_append_q8_step(pl.p.k_q, pl.p.k_q, pl.p.k_scale, pl.p.k_scale, table, step, kc, kc, s, nullptr,
+                             host ? &hk : nullptr);
+        k::kv_append_q4_step(pl.p.v_q4, pl.p.v_q4, table, step, vc, vc, s, nullptr, host ? &hv : nullptr);
+    } else if (fmt == k::kKvQ4) k::kv_append_q4_step(pl.p.k_q4, pl.p.v_q4, table, step, kc, vc, s, nullptr, host);
     else if (fmt == k::kKvInt8) k::kv_append_q8_step(pl.p.k_q, pl.p.v_q, pl.p.k_scale, pl.p.v_scale, table, step, kc, vc, s, nullptr, host);
     else k::kv_append_step(pl.p.k_pool, pl.p.v_pool, table, step, kc, vc, s, nullptr, host);
 }
@@ -118,6 +129,13 @@ const uint8_t* host_of(const void* dev) {   // a mapped host pool's host address
 struct HostArray { const uint8_t* x; const uint8_t* y; size_t len; };   // an array of two host copies, bytes per block
 std::vector<HostArray> host_arrays(const Pools& x, const Pools& y, int fmt, const k::QsaShapes& s) {
     const size_t rows = (size_t) (s.n_head_kv * s.page_size);
+    if (fmt == k::kKvHybrid) {
+        const size_t c = rows * (size_t) s.head_dim, sc = rows * (size_t) (s.head_dim / k::KV_Q8_GROUP) * 2;
+        const size_t q4 = rows * k::kv_q4_bytes_per_head((int) s.head_dim);
+        return {{host_of(x.p.k_q), host_of(y.p.k_q), c},
+                {host_of(x.p.k_scale), host_of(y.p.k_scale), sc},
+                {host_of(x.p.v_q4), host_of(y.p.v_q4), q4}};
+    }
     if (fmt == k::kKvQ4) {
         const size_t n = rows * k::kv_q4_bytes_per_head((int) s.head_dim);
         return {{host_of(x.p.k_q4), host_of(y.p.k_q4), n}, {host_of(x.p.v_q4), host_of(y.p.v_q4), n}};
@@ -132,7 +150,7 @@ std::vector<HostArray> host_arrays(const Pools& x, const Pools& y, int fmt, cons
 }
 
 bool run(int fmt) {
-    const char* name = fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
+    const char* name = fmt == k::kKvHybrid ? "k8v4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
     k::QsaShapes s = k::qsa_real_shapes();
     const int64_t N = 40000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;   // must evict: slots < blocks
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), NQ = 8;
@@ -178,6 +196,7 @@ bool run(int fmt) {
         const int32_t st[4] = {(int32_t) pos, (int32_t) (pos + 1), (int32_t) ((pos + 1) / 4), 0};
         ck(cudaMemcpy(kc, hk.data(), hk.size() * 4, cudaMemcpyHostToDevice), "k");
         ck(cudaMemcpy(vc, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice), "v");
+        if (fmt == k::kKvHybrid) k::fwht256_inplace_cuda(vc, H, nullptr);
         ck(cudaMemcpy(step, st, sizeof(st), cudaMemcpyHostToDevice), "step");
         append(ref, ident, step, kc, vc, s, fmt, nullptr);
         append(slots, m.page_table, step, kc, vc, s, fmt, &host.p);
@@ -542,8 +561,8 @@ bool run_segments(bool bench) {
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
-    const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), d = run_segments(bench);
-    if (!a || !b || !c || !d) ++g_fail;
+    const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), h = run(k::kKvHybrid), d = run_segments(bench);
+    if (!a || !b || !c || !h || !d) ++g_fail;
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

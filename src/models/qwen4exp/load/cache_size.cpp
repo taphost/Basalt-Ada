@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
+#include "window_rows.hpp"
 #include <chrono>
 #include <thread>
 
@@ -88,6 +89,7 @@ int cache_size(Context& context) {
     const uint64_t max_cache_blob = basalt::kernels::cpu::expert_layout().max_blob;
     const uint64_t cache_slot_bytes = profile.empty() ? max_cache_blob : (max_cache_blob + 255) / 256 * 256;
     const bool auto_cache = o.expert_cache < 0;
+    o.window_rows = basalt::kernels::verify_window_rows(o.batch, o.spec);
     if (o.expert_cache < 0) {
         // the prompt path's cuBLAS handle is made now, so the free figure below already has its device memory out
         if (o.serve && o.prefill_chunk > 0 && !basalt::prefill::Gemm::prepare_handle(err)) return fatal_start_error(err);
@@ -105,11 +107,16 @@ int cache_size(Context& context) {
         // window rows, and beside it the streams, the plan and the batch slots' window state, come out of the reserve too,
         // so the free VRAM after loading is the reserve itself
         constexpr int64_t kWindowStateMib = 40;
-        const int win_t = std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2});
+        int win_t = basalt::kernels::verify_window_rows(o.batch, o.spec);
+        auto window_b = [&](int rows) -> int64_t {
+            if (!o.serve) return 0;
+            return (int64_t) basalt::core::Verifier::arena_bytes(wt, g, ss, native_head.loaded() ? &native_head : nullptr, rows) +
+                   (kWindowStateMib << 20);
+        };
         if (o.serve)
             context.window_arena_planned =
                 basalt::core::Verifier::arena_bytes(wt, g, ss, native_head.loaded() ? &native_head : nullptr, win_t);
-        int64_t late_b = o.serve ? (int64_t) context.window_arena_planned + (kWindowStateMib << 20) : 0;
+        int64_t late_b = window_b(win_t);
         // the kernels that first run after the cache is sized (the prompt path's, the verify windows') load into the
         // reserve when modules load lazily.  A server loading every kernel up front still loads cuBLAS's GEMM kernels on
         // their first use and captures its window graphs after the cache, so the same room stays back for those, and
@@ -182,7 +189,14 @@ int cache_size(Context& context) {
                 cudaGetLastError();
             }
         }
-        const int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
+        const int64_t non_win_b = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + (late_b - window_b(win_t));
+        win_t = auto_window_rows(o.batch, o.spec, g.n_expert_used, o.serve && o.batch > 0, multi_gpu, o.peer_device >= 1,
+                                 (int64_t) free_b - non_win_b, expert_total_bytes, window_b);
+        o.window_rows = win_t;
+        if (o.serve)
+            context.window_arena_planned =
+                basalt::core::Verifier::arena_bytes(wt, g, ss, native_head.loaded() ? &native_head : nullptr, win_t);
+        const int64_t reserve = non_win_b + window_b(win_t);
         const int64_t blob = (int64_t) cache_slot_bytes;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());

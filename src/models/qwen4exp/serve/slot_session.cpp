@@ -26,6 +26,9 @@ void QfnSlotSession::reset() {
     acc_ = 0.6;
     since_draft_ = 0;
     n_dr_ = 0;
+    df2_drawn_n_ = 0;
+    df2_drawn_pos_ = -1;
+    df2_drawn_anchor_ = -1;
 }
 
 int QfnSlotSession::batch_rows() const { return std::min(basalt::kernels::kVerifyMaxT, rt_.ver.max_t()); }
@@ -108,6 +111,15 @@ Result QfnSlotSession::decode_kept(basalt::model::ModelSession* const* sessions,
     const Clock::time_point c0 = Clock::now();
     if (rt.batch_spec) {
         if (!rt.ver.commit_slots_begin(nk, err)) return {Status::Error, err};
+        if (rt.dflash2_on) {
+            basalt::core::QfnDflash2::CommitSeg segs[basalt::kernels::kVerifyMaxT] = {};
+            for (int i = 0; i < n; ++i) {
+                QfnSlotSession& s = *static_cast<QfnSlotSession*>(sessions[i]);
+                segs[i] = {s.b_, s.r0_, nk[i], s.pos0_};
+            }
+            if (!rt.dflash2.commit_verify_batch(segs, n, rt.win_rows, rt.main_stream, err))
+                return {Status::Error, err};
+        }
         rt.commit_open = true;
     } else if (!rt.ver.commit_slots(nk, err)) {
         return {Status::Error, err};
@@ -124,7 +136,7 @@ Result QfnSlotSession::draft_begin(int32_t anchor, int64_t pos, int n) {
 // The next windows' drafts of the slots that go on, one slot at a time on its own draft K/V, beside the last window's
 // commit.  When not every slot can verify drafts (the window holds as many rows as slots), the slots likeliest to use
 // them draft and the others only advance their draft K/V.
-Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, const int32_t*, const int64_t* pos, const int*, int count) {
+Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* dn, int count) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     QfnRuntime& rt = rt_;
     if (!rt.batch_spec) return {Status::NotImplemented, "qwen4exp: the slots draft nothing"};
@@ -136,6 +148,41 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
     }
     const Clock::time_point d0 = Clock::now();
     std::string err;
+    if (rt.dflash2_on) {
+        basalt::core::QfnDflash2::DraftReq reqs[MR] = {};
+        const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
+        const int df_cap = std::min(rt.S_mtp - 1, rt.dflash2.max_drafts());
+        for (int i = 0; i < count; ++i) {
+            QfnSlotSession& s = *ss[i];
+            const basalt::kernels::SamplerParams& sp = rt.slot_sampling[(size_t) s.b_];
+            const bool draw_on = draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f;
+            const int n_dr = std::max(0, std::min(df_cap, dn[i]));
+            reqs[i].store = s.b_;
+            reqs[i].anchor = anchors[i];
+            reqs[i].pos = pos[i];
+            reqs[i].max_drafts = n_dr;
+            reqs[i].temp = draw_on ? sp.temperature * draw_scale : 0.0f;
+            reqs[i].seed = sp.seed;
+            reqs[i].out_ids = s.dr_;
+            reqs[i].out_probs = s.dp_;
+        }
+        if (!rt.dflash2.draft_batch(reqs, count, rt.main_stream, err)) return {Status::Error, err};
+        for (int i = 0; i < count; ++i) {
+            QfnSlotSession& s = *ss[i];
+            s.n_dr_ = reqs[i].max_drafts;
+            s.since_draft_ = 0;
+            if (reqs[i].temp > 0.0f && s.n_dr_ > 0) {
+                s.df2_drawn_n_ = s.n_dr_;
+                s.df2_drawn_pos_ = pos[i];
+                s.df2_drawn_anchor_ = anchors[i];
+            } else {
+                s.df2_drawn_n_ = 0;
+            }
+        }
+        rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+        if (!rt.commit_settle(err)) return {Status::Error, err};
+        return {};
+    }
     int ord[MR];
     for (int i = 0; i < count; ++i) ord[i] = i;
     sort_small(ord, count, [&](int x1, int x2) {
@@ -180,6 +227,7 @@ Result QfnSlotSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
 
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int QfnSlotSession::own_window(const float* chance, int n) const {
+    if (rt_.dflash2_on) return 0;
     int T = 1;
     while (T < rt_.S_mtp && T - 1 < n && cum_.keep(chance, T - 1)) ++T;
     return T;
@@ -196,11 +244,11 @@ Result QfnSlotSession::copy_logits(int row, float* out) {
     return {};
 }
 
-Result QfnSlotSession::resample_row(int row, const float* bias, int32_t& token) {
+Result QfnSlotSession::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     if (row < 0 || row >= rows_) return {Status::Error, "qwen4exp: a draw outside the slot's window"};
-    const std::vector<float> b(bias, bias + rt_.n_vocab);
+    const size_t n_words = allow_mask != nullptr ? ((size_t) rt_.n_vocab + 31u) / 32u : 0u;
     std::string err;
-    if (!rt_.ver.resample_row(r0_ + row, pos0_, b, token, err)) return {Status::Error, err};
+    if (!rt_.ver.resample_row(r0_ + row, pos0_, allow_mask, n_words, bias, token, err)) return {Status::Error, err};
     return {};
 }
 

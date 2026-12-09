@@ -82,24 +82,13 @@ struct DecMoe {
         bool live = false;
     };
     std::vector<XPeer> xp;
-    // the staged share (a card without peers): every expert's host-RAM address (device alias) or 0, its host copy and
-    // the source's places it was read at, the staged count per count of distinct CPU misses, the copy's own stream
-    unsigned long long* stage_src = nullptr;
-    unsigned long long* stage_host = nullptr;
-    uint64_t stage_gen = 0;
-    int32_t* stage_k = nullptr;
-    cudaStream_t st_s = nullptr;
-    cudaEvent_t st_fork = nullptr, st_join = nullptr;
-    int64_t stage_stride = 0;
-    int stage_blocks = 0;
-    int stage_min = 0;   // the fewest distinct CPU misses a layer stages a share of
     // pinned staging of the residency uploads: the copies take their source from here, so the call does
     // not wait for the stream; a ring of slots, each reused only after the window's stream sync
     uint8_t* pin = nullptr;
     size_t pin_stride = 0;
     int pin_i = 0;
     static constexpr int kPinSlots = 8;
-    std::vector<uint32_t> put_i;             ///< dm_sync: the peer entries that changed
+    std::vector<uint32_t> put_i;             ///< dm_sync: the entries that changed
 };
 
 }  // namespace basalt::core

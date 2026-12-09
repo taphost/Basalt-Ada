@@ -32,12 +32,15 @@ bool Verifier::capture_batch(int R, std::string& err) {
         err = "verify: begin batch capture failed";
         return false;
     }
+    const bool saved_dm = batch_dm_;
+    batch_dm_ = dm_ != nullptr && R <= dm_rows();
     batch_rec_ = true;
     pdl_rec_ = pdl_try;
     std::string rerr;
     const bool ok = record_window(R, cs_, rerr);
     batch_rec_ = false;
     pdl_rec_ = false;
+    batch_dm_ = saved_dm;
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok || ce != cudaSuccess) {
