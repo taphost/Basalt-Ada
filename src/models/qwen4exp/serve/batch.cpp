@@ -65,15 +65,16 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
-        // each step lands at its window count, whether or not the copies are done (the window waits for them): which
-        // experts the GPU computes and which the CPU does round differently, so a swap landing when a copy happens to
-        // finish would change a row's bits from run to run
-        if (ba_job) {
+        // a window never waits for the tier's work unless --reproducible pins it: while the copy worker runs or
+        // the round's copies are unfinished the steps below are skipped and retried at the next window, so a swap
+        // lands where its copies finished and the placement a round computes can vary from run to run
+        const bool tier_waits = o.reproducible;
+        if (ba_job && (tier_waits || ba_thr.finished())) {
             Host::mark(-1);
             ba_join();
             Host::mark(Host::kAdaptJoin);
         }
-        {
+        if (tier_waits || !ba_job) {
             auto spawn_copies = [&] {
                 if (std::function<void()> copies = ver.take_post_launch()) {
                     if (basalt::core::diagnostics().decode_timing) {
@@ -90,12 +91,14 @@ bool QfnEngine::round_begin(int running, std::string& e) {
                 }
             };
             if (xq_stage != 0) {
-                const int was = xq_stage;
-                ok = xq_advance(o.reproducible || running > 1, true);
-                // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
-                // for them while the worker runs them
-                if (ok && was == 1 && xq_stage == 2) spawn_copies();
-                acted = true;
+                if (tier_waits || cudaEventQuery(adapt_ev) == cudaSuccess) {
+                    const int was = xq_stage;
+                    ok = xq_advance(o.reproducible || running > 1, true);
+                    // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
+                    // for them while the worker runs them
+                    if (ok && was == 1 && xq_stage == 2) spawn_copies();
+                    acted = true;
+                }
             } else if (ba_win % o.adapt_every == 0) {
                 const int64_t np0 = xq_noplace;
                 ok = xq_round(false, true);
