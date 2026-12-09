@@ -2,7 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/vram_backing.hpp"
-#include "qfn_state.hpp"
+#include "qfn_engine.hpp"
 
 #include "basalt/core/host_plan.hpp"
 
@@ -10,7 +10,7 @@ namespace basalt::models::qwen4exp::serve {
 
 // Windows: the commit WDDM charges for every GPU allocation is given back between requests, once more has been
 // allocated since the last sweep
-void QfnRuntime::vram_commit_sweep() {
+void QfnEngine::vram_commit_sweep() {
     if (!o.release_vram_commit || !basalt::platform::vram_backing_supported()) return;
     // the walk over the address space costs a request that comes right after the last one: only when the
     // device holds more than at the last sweep
@@ -29,7 +29,7 @@ void QfnRuntime::vram_commit_sweep() {
 }
 
 // the prompt path's loan with `live` slots: its chunk as large as fits, and the first slot it covers
-int32_t QfnRuntime::loan_plan(int64_t live, int64_t& chunk) {
+int32_t QfnEngine::loan_plan(int64_t live, int64_t& chunk) {
     PfPart& p = pf_parts[0];
     auto fits = [&](int64_t c) {
         const int64_t k = part_slots(p, c);
@@ -47,7 +47,7 @@ int32_t QfnRuntime::loan_plan(int64_t live, int64_t& chunk) {
     return (int32_t) std::max<int64_t>(0, live - part_slots(p, c));
 }
 
-void QfnRuntime::relend() {   // the prompt path's loan: the end of the slots left, its chunk as large as fits
+void QfnEngine::relend() {   // the prompt path's loan: the end of the slots left, its chunk as large as fits
     if (pf_parts.empty() || pf_parts[0].first < 0) return;
     PfPart& p = pf_parts[0];
     int64_t c = 0;
@@ -59,7 +59,7 @@ void QfnRuntime::relend() {   // the prompt path's loan: the end of the slots le
 // The resident RAM mode holds only the experts no slot holds, so an expert in a slot about to go has no RAM
 // copy: it is copied from its slot into a RAM home first and read from there like the compact copy's.  Refused
 // (nothing copied) when the RAM above the floor cannot take them.  `live`: the slots that stay.
-bool QfnRuntime::home_given_up(int64_t live, std::string& e) {
+bool QfnEngine::home_given_up(int64_t live, std::string& e) {
     if (!src.complement_ready()) return true;
     // the slots the loan will overwrite keep a RAM copy too, so a prompt never costs a file read
     int64_t from = live;
@@ -105,7 +105,7 @@ bool QfnRuntime::home_given_up(int64_t live, std::string& e) {
 // `for_sleep` (SLEEP and WAKE): the cache goes to its smallest size and comes back to the same placement, with no
 // request between the two, so neither --vram-elastic (any segmented cache does) nor a peer card's tier stands in
 // the way
-bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply) {
+bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply) {
     // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
     char* end = nullptr;
     const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;
@@ -122,7 +122,6 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
         return false;
     }
     if (peer.valid() && !for_sleep) { e = "VRAM: not with a peer card (gpu-mode peer)"; return false; }
-    if (!finish_loan_return(true, e)) return false;
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
     if (!ver.wait_commit(e)) return false;
@@ -244,12 +243,13 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
     return true;
 }
 
-int QfnRuntime::init_memory() {
+int QfnEngine::init_memory() {
     // the load's own buffers and the RAM held for buffers nothing made are gone: RAM still free keeps the next-hottest
     // experts the copy left out
     if (const uint64_t held = basalt::core::host_plan_release(); held > 0)
         basalt::log::info("basalt serve", "RAM: %.2f GiB held for host buffers not made, given back",
                           (double) held / 1073741824.0);
+    if (g.dense()) return 0;   // no experts: no RAM copy to top up, no tiers to report
     if (srcp == &src && src.complement_ready() && o.resident_budget == 0) {
         int64_t n_top = 0;
         const uint64_t add = src.top_up(stages.empty() ? profile : profile_all, [&](int32_t l, int32_t e) {
@@ -263,16 +263,10 @@ int QfnRuntime::init_memory() {
         }
     }
     report_expert_tiers();
-    // from here the RAM guard watches: below its floor the engine sheds and new requests wait, and a running
-    // request stops only once the RAM is critical.  The checkpoints stay through a shed: a live request's rewind and
-    // the deferred copy in flight use them.
-    start_guard();
-
     // a VRAM shrink's RAM homes stop 256 MiB above the reserve
     src.set_homes_reserve(256ull << 20);
     if (const uint64_t avail = basalt::platform::available_memory(); avail > 0)
-        basalt::log::info("basalt serve", "RAM %.2f GiB free, guard %.2f GiB", (double) avail / 1073741824.0,
-                          (double) guard_floor / 1073741824.0);
+        basalt::log::info("basalt serve", "RAM %.2f GiB free", (double) avail / 1073741824.0);
     return 0;
 }
 

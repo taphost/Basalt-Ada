@@ -40,13 +40,20 @@ public:
     size_t vocab_size() const { return raw_.size(); }
 
     /// Tokenizes UTF-8 `text` into `out`. Type-4 literals always become their token, type-3 ones only with
-    /// `parse_special`; a literal that starts inside a `plain` span is text. False with `err` if a piece cannot be built
-    /// from the vocabulary.
-    bool encode(std::string_view text, bool parse_special, const std::vector<Span>& plain, std::vector<int32_t>& out,
-                std::string& err);
+    /// `parse_special`; a literal that starts inside a `plain` span is text. At each byte offset of `cuts` (ascending)
+    /// pre-tokenizing starts afresh, as if the text on each side were tokenized on its own (an encoder's segments).
+    /// False with `err` if a piece cannot be built from the vocabulary.
+    bool encode(std::string_view text, bool parse_special, const std::vector<Span>& plain,
+                const std::vector<size_t>& cuts, std::vector<int32_t>& out, std::string& err);
+    bool encode(std::string_view text, bool parse_special, const std::vector<Span>& plain,
+                std::vector<int32_t>& out, std::string& err) {
+        return encode(text, parse_special, plain, {}, out, err);
+    }
 
     /// The raw bytes one token stands for (empty for an id without a token).
     const std::string& token_bytes(int32_t id) const { return raw_[(size_t) id]; }
+    /// Whether `id` is a special/control token (token_type 3 or 4).
+    bool is_special(int32_t id) const { return id >= 0 && (size_t) id < special_.size() && special_[(size_t) id] != 0; }
 
 private:
     struct Merge {
@@ -85,6 +92,7 @@ private:
     static void build_literals(LiteralSet& set, const std::vector<Literal>& all);
 
     std::vector<std::string> raw_;          // token id -> bytes
+    std::vector<uint8_t> special_;          // 1 for control/user-defined special tokens (type 3 or 4)
     int32_t byte_id_[256];                  // byte -> its single-byte token, or -1
     std::vector<Merge> merges_;             // open addressing, power-of-two size
     uint64_t merge_mask_ = 0;

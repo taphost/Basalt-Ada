@@ -23,63 +23,13 @@ struct HeldMeet {
     bool respelled() const { return held > 0 && !exact; }
 };
 
-/// The held ids past the common prefix that may be respelled: up to 1M tokens so an early BPE split never ages out.
-constexpr int64_t kRespellMax = 1 << 20;
-
-/// One image's token span inside a sequence, matching `ImgKey` (`start`, `hash`) plus its contiguous pad run length.
-struct ImgSpan {
-    int64_t start = 0;
-    int64_t len = 0;
-    uint64_t hash = 0;
-};
-
-/// Contiguous run of tokens equal to `seq[start]` starting at `start`.
-inline int64_t pad_run_len(const int32_t* seq, int64_t n, int64_t start) {
-    if (start < 0 || start >= n) return 0;
-    const int32_t id = seq[start];
-    int64_t len = 1;
-    while (start + len < n && seq[start + len] == id) ++len;
-    return len;
+/// Whether a respelled held prefix ends before the first image (`-1` means no image).
+inline bool respell_before_media(const HeldMeet& meet, int64_t media_start) {
+    return meet.respelled() && (media_start < 0 || meet.resume <= media_start);
 }
 
-/// The ids two sequences share from the start.
-inline int64_t shared_start(const int32_t* a, int64_t an, const int32_t* b, int64_t bn) {
-    const int64_t lim = std::min(an, bn);
-    return lim > 0 ? std::mismatch(a, a + lim, b).first - a : 0;
-}
-
-namespace detail {
-
-/// Stream-compare the raw bytes of `held[h0..h_end)` against `prompt[p0..j)` where `j <= p_limit`, requiring an exact
-/// prompt token boundary. Returns `j` on match, or `-1` on mismatch / empty token bytes / overrun past `p_limit`.
-template <class Bytes>
-int64_t match_bytes_prefix(const int32_t* prompt, int64_t p0, int64_t p_limit, const int32_t* held, int64_t h0,
-                           int64_t h_end, Bytes bytes) {
-    if (h0 == h_end) return p0 <= p_limit ? p0 : -1;
-    int64_t j = p0;
-    size_t po = 0;
-    std::string_view pb;
-    for (int64_t i = h0; i < h_end; ++i) {
-        const std::string_view hb = bytes(held[i]);
-        if (hb.empty()) return -1;
-        size_t ho = 0;
-        while (ho < hb.size()) {
-            if (po == pb.size()) {
-                if (j >= p_limit) return -1;
-                pb = bytes(prompt[j++]);
-                if (pb.empty()) return -1;
-                po = 0;
-            }
-            const size_t take = std::min(hb.size() - ho, pb.size() - po);
-            if (hb.compare(ho, take, pb.data() + po, take) != 0) return -1;
-            ho += take;
-            po += take;
-        }
-    }
-    return po == pb.size() ? j : -1;
-}
-
-}  // namespace detail
+/// The held ids past the common prefix that may be respelled: a reply's worth.
+constexpr int64_t kRespellMax = 1 << 17;
 
 /// `bytes(id)` is the raw bytes a token stands for (empty when it has none). An exact prefix meets a prompt only when it is
 /// shorter than it: the prompt's last token always starts the first window. With `respell` false only an exact
@@ -87,64 +37,52 @@ int64_t match_bytes_prefix(const int32_t* prompt, int64_t p0, int64_t p_limit, c
 template <class Bytes>
 HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, bool respell, Bytes bytes) {
     if (h < 1 || n < 1) return {};
-    const int64_t k = shared_start(prompt, n, held, h);
+    const int64_t k = std::mismatch(held, held + std::min(h, n), prompt).first - held;
     if (k == h) return h < n ? HeldMeet{h, h, true} : HeldMeet{};
     if (!respell || k == 0 || h - k > kRespellMax) return {};
-    const int64_t j = detail::match_bytes_prefix(prompt, k, n - 1, held, k, h, bytes);
-    return j < 0 ? HeldMeet{} : HeldMeet{h, j, false};
-}
-
-/// Like `meet_held`, but supports image pad runs (`ImgSpan`s): text segments between matching images are compared by
-/// raw bytes, image pad runs must match exactly in `(len, hash, token ids)`, and new images appended in `prompt` after
-/// `held` ends are preserved.
-template <class Bytes>
-HeldMeet meet_held_media(const int32_t* prompt, int64_t n, const std::vector<ImgSpan>& prompt_imgs, const int32_t* held,
-                         int64_t h, const std::vector<ImgSpan>& held_imgs, bool respell, Bytes bytes) {
-    if (prompt_imgs.empty() && held_imgs.empty()) return meet_held(prompt, n, held, h, respell, bytes);
-    if (h < 1 || n < 1 || prompt_imgs.size() < held_imgs.size()) return {};
-    const int64_t k = shared_start(prompt, n, held, h);
-    const size_t m = held_imgs.size();
-    if (k == h) {
-        if (h >= n) return {};
-        for (size_t idx = 0; idx < m; ++idx) {
-            if (prompt_imgs[idx].start != held_imgs[idx].start || prompt_imgs[idx].len != held_imgs[idx].len ||
-                prompt_imgs[idx].hash != held_imgs[idx].hash)
-                return {};
+    int64_t i = k, j = k;
+    std::string want;
+    while (i < h) {
+        if (bytes(held[i]).empty()) {
+            // An id without bytes (e.g. a chat-template turn marker): match by exact id so a respelled reply
+            // from an earlier turn stays matched across subsequent turns.
+            if (j >= n || prompt[j] != held[i]) return {};
+            ++i;
+            ++j;
+            continue;
         }
-        if (m < prompt_imgs.size() && prompt_imgs[m].start < h) return {};
-        return {h, h, true};
+        want.clear();
+        while (i < h) {
+            const std::string_view b = bytes(held[i]);
+            if (b.empty()) break;
+            want.append(b);
+            ++i;
+        }
+        size_t got = 0;
+        while (got < want.size() && j < n) {
+            const std::string_view piece = bytes(prompt[j]);
+            if (piece.empty() || piece.size() > want.size() - got || want.compare(got, piece.size(), piece) != 0)
+                return {};
+            got += piece.size();
+            ++j;
+        }
+        if (got != want.size()) return {};
     }
-    if (!respell || k == 0 || h - k > kRespellMax) return {};
-    size_t m_pre = 0;
-    while (m_pre < m && held_imgs[m_pre].start + held_imgs[m_pre].len <= k) {
-        if (prompt_imgs[m_pre].start != held_imgs[m_pre].start || prompt_imgs[m_pre].len != held_imgs[m_pre].len ||
-            prompt_imgs[m_pre].hash != held_imgs[m_pre].hash)
-            return {};
-        ++m_pre;
-    }
-    if ((m_pre < m && held_imgs[m_pre].start < k) || (m_pre < prompt_imgs.size() && prompt_imgs[m_pre].start < k))
-        return {};
-    int64_t hi = k;
-    int64_t pi = k;
-    for (size_t idx = m_pre; idx < m; ++idx) {
-        const ImgSpan& ps = prompt_imgs[idx];
-        const ImgSpan& hs = held_imgs[idx];
-        if (ps.hash != hs.hash || ps.len != hs.len || hs.len <= 0) return {};
-        if (hs.start < hi || ps.start < pi || hs.start + hs.len > h || ps.start + ps.len > n) return {};
-        if (detail::match_bytes_prefix(prompt, pi, ps.start, held, hi, hs.start, bytes) != ps.start) return {};
-        if (!std::equal(held + hs.start, held + hs.start + hs.len, prompt + ps.start)) return {};
-        hi = hs.start + hs.len;
-        pi = ps.start + ps.len;
-    }
-    const int64_t p_limit = m < prompt_imgs.size() ? prompt_imgs[m].start : n - 1;
-    if (p_limit < pi || p_limit >= n) return {};
-    const int64_t j = detail::match_bytes_prefix(prompt, pi, p_limit, held, hi, h, bytes);
-    return j < 0 ? HeldMeet{} : HeldMeet{h, j, false};
+    if (j >= n) return {};
+    return {h, j, false};
 }
 
 /// Whether a prompt that grows from `n` to `grown` tokens still leaves `want` tokens of answer in a context of `ctx`
 /// (the engine keeps 8 free). A prompt that does not grow always fits: the request was admitted with it.
-inline bool respell_fits(int64_t grown, int64_t n, int64_t want, int64_t ctx) { return grown <= n || grown + want + 8 <= ctx; }
+inline bool respell_fits(int64_t grown, int64_t n, int64_t want, int64_t ctx) {
+    return grown <= n || (ctx >= 8 && grown <= ctx - 8 && want <= ctx - 8 - grown);
+}
+
+/// The ids two sequences share from the start.
+inline int64_t shared_start(const int32_t* a, int64_t an, const int32_t* b, int64_t bn) {
+    const int64_t lim = std::min(an, bn);
+    return lim > 0 ? std::mismatch(a, a + lim, b).first - a : 0;
+}
 
 /// Whether the held ids from `k` on spell the bytes of the prompt's tokens from `k` on: the model wrote the start of
 /// the prompt in other pieces than the tokenizer cuts it into (a reply the client sends back), so the ids part where

@@ -95,4 +95,6 @@ struct RoutedTrade {
 int64_t plan_routed_trades(const float* use, const int32_t* slot, const uint8_t* in_ram, const uint8_t* lent_out,
                            int32_t n, int64_t first, std::vector<RoutedTrade>& out);
 
+bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_bytes);
+
 }  // namespace basalt::models::qwen4exp::serve

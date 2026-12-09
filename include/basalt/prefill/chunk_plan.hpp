@@ -59,4 +59,9 @@ inline std::vector<int64_t> chunk_list(int64_t tokens, int64_t chunk, int64_t he
     return v;
 }
 
+/// Rows per hand-off buffer to retain a finite draft window across two buffers; zero means no finite window.
+inline int64_t split_hand_rows(int64_t chunk, int64_t draft_window) {
+    return std::max(chunk, draft_window / 2 + draft_window % 2);
+}
+
 }  // namespace basalt::prefill

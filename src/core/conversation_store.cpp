@@ -810,6 +810,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             ConversationKv k;
             k.format = kv.format; k.heads = kv.heads; k.head_dim = kv.head_dim; k.page_size = kv.page_size;
             k.idx_dim = kv.idx_dim;
+            k.held_from = kv.held_from;
             k.cells = kv.page_size > 0 ? (P + kv.page_size - 1) / kv.page_size * kv.page_size : 0;
             k.pooled_rows = kv.pooled_rows > 0 ? P / row_cells_ + 1 : 0;
             const ConversationBuffer* from[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
@@ -943,7 +944,8 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             k.heads = s.meta[2]; k.head_dim = s.meta[3]; k.page_size = s.meta[4]; k.idx_dim = s.meta[6];
             kv_cells[s.index] = s.meta[1];
             kv_rows[s.index] = s.meta[5];
-            if (k.page_size <= 0 || s.meta[1] < tail_from || s.meta[5] < 0 || k.idx_dim < 0) return fail("bad K/V extents", SIZE_MAX);
+            if (k.page_size <= 0 || s.meta[1] < tail_from || s.meta[5] < 0 || k.idx_dim < 0 || s.meta[7] < 0) return fail("bad K/V extents", SIZE_MAX);
+            k.held_from = s.meta[7] - 1;
             k.cells = (P + k.page_size - 1) / k.page_size * k.page_size;
             k.pooled_rows = s.meta[5] > 0 ? P / row_cells_ + 1 : 0;
             if (k.cells > s.meta[1] || k.pooled_rows > s.meta[5]) return fail("K/V shorter than the match", SIZE_MAX);
@@ -1274,6 +1276,11 @@ void ConversationStore::writer() {
 
 bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, std::string& error) {
     const SavedConversation& img = job.image;
+    for (const ConversationKv& kv : img.kv)   // the head section keeps held_from + 1, 0 when not known
+        if (kv.held_from < -1 || kv.held_from == std::numeric_limits<int64_t>::max()) {
+            error = "conversation store: a K/V layer's held cell is out of range";
+            return false;
+        }
     const int64_t n_ids = (int64_t) img.live.ids.size();
     const int64_t ib = std::max<int64_t>(1, row_cells_);
     // each layer's bytes per cell and per pooled row; whole blocks need every layer's buffers to divide evenly
@@ -1400,8 +1407,9 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
     for (size_t i = 0; i < img.kv.size(); ++i) {
         const ConversationKv& kv = img.kv[i];
         Section& s = add(srcs, kKvHead, (uint32_t) i, 0, nullptr);
-        const int64_t meta[7] = {kv.format, kv.cells, kv.heads, kv.head_dim, kv.page_size, kv.pooled_rows, kv.idx_dim};
-        std::copy(meta, meta + 7, s.meta);
+        const int64_t meta[8] = {kv.format, kv.cells, kv.heads, kv.head_dim, kv.page_size, kv.pooled_rows, kv.idx_dim,
+                                 kv.held_from + 1};
+        std::copy(meta, meta + 8, s.meta);
         Section& r = add(srcs, kKvRate, (uint32_t) i, 0, nullptr);
         for (int k = 0; k < 4; ++k) r.meta[k] = (int64_t) rates[i].cell[k];
         r.meta[4] = (int64_t) rates[i].row;

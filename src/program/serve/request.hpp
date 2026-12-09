@@ -28,10 +28,26 @@ protected:
     float req_penalty_freq{};
     float req_penalty_present{};
     int req_penalty_last_n{};
+    // the horde/koboldcpp truncation filters and the temperature stage's dynamic temperature + smoothing
+    // (SamplerParams in basalt/kernels/sampler.hpp has the semantics); request_parse refuses the filters
+    // on the wide path (top_k 0 or over 64)
+    float req_tfs{};
+    float req_typical{};
+    float req_top_a{};
+    float req_xtc_prob{};
+    float req_xtc_thresh{};
+    float req_dyna_low{};
+    float req_dyna_high{};
+    float req_dyna_exp{};
+    float req_smooth_factor{};
+    float req_smooth_curve{};
     std::string req_bias_text{};   // logit_bias=id:value,...: added to the verifier's logits (see ver.set_logit_bias)
     bool req_bias_present{};
     int64_t req_gprompt{};
     int64_t req_reply{};   ///< reply=N: the first N ids are the prompt, the rest the reply being written (no turn begins there)
+    /// The tokens of the reply that come before this run (past reply=N): a seeded draw counts on from them, so a reply
+    /// that continues in a new run (a batch slot, the solo path again) draws what it would have drawn without the move.
+    int64_t reply_drawn() const { return req_reply > 0 && req_reply < n ? n - req_reply : 0; }
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
     int req_cvec{};
     float req_relax{};
@@ -72,12 +88,15 @@ protected:
     bool from_live{};
     int slot_source{};
     int64_t slot_tokens{};
+    bool resumed_partial{};
     bool resumed_from0{};
     int64_t resumed_chunk{};
     const ConvCheckpoint* slot_ck{};
+    const std::vector<ConvCheckpoint>* slot_chain{};   ///< the chain slot_ck (or the slot's root) comes from
     int own_slot{};
     basalt::core::ConversationCache::Match parked{};
     std::optional<basalt::core::SavedConversation> incoming{};
+    bool incoming_lent{};   ///< `incoming` is another conversation that shares this prompt's start: it goes back to the cache
     int64_t in_tokens{};
     bool in_live{};
     basalt::core::ConversationStore::Match on_disk{};
@@ -130,7 +149,6 @@ protected:
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
-    virtual void sync_image_starts() {}
     Flow restore();
     Flow parse();
     Flow prepare_prompt();

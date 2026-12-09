@@ -219,6 +219,8 @@ struct QsaState {
     /// The elastic KV (qsa_set_kv_elastic): the pool arrays above live in this arena's ranges, and only its first
     /// `cells()` cells are backed.  Null: the pools are carved from the session arena, all backed.
     KvArena* kv_arena = nullptr;
+    KvArena* kv_group = nullptr;
+    int64_t page_mul = 1;
     int64_t n_pages = 0;
     int64_t max_cells = 0;
 
@@ -282,6 +284,18 @@ void qsa_set_kv_int8(bool enabled);
 /// `idx_pooled` + RoPE tables (streamed mode 1) in a KvArena with the first `floor_cells` cells backed; 0 turns it off.
 void qsa_set_kv_elastic(int64_t floor_cells);
 int64_t qsa_kv_elastic();
+void qsa_set_kv_lazy(bool lazy);
+struct QsaKvGroup {
+    int64_t layers = 0;
+    KvArena* arena = nullptr;
+    int64_t mul = 0;
+    std::vector<uint64_t> page_bytes;
+    std::vector<int64_t> taken;
+    bool refused = false;
+    int pooled = -1;
+    int64_t pooled_taken = 0;
+};
+void qsa_set_kv_group(QsaKvGroup* group);
 /// Frees a state's elastic KV (no-op without one).
 void qsa_state_release(QsaState& st);
 bool qsa_kv_int8();
@@ -314,10 +328,12 @@ uint64_t qsa_prompt_state_carve(const ModelGeometry& g, int64_t max_cells, void*
 void qsa_prompt_state_clear(const QsaState& st, const ModelGeometry& g, void* stream);
 /// A queued copy of device memory between two sessions' cards (`dst`, `src`, bytes); false when it could not be queued.
 using DeviceCopy = std::function<bool(void* dst, const void* src, uint64_t bytes)>;
+using DeviceCopy2D =
+    std::function<bool(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, size_t rows)>;
 /// Copies the K/V and pooled keys of cells [cell0, cell1), and the indexer's tail, spare and block position, from `src`
-/// into `dst` (both whole in VRAM, one format) through `copy`.
+/// into `dst` (both whole in VRAM, one format) through `copy` (and `copy_2d` when a side is strided via QsaKvGroup).
 bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometry& g, int64_t cell0, int64_t cell1,
-                          const DeviceCopy& copy, std::string& err);
+                          const DeviceCopy& copy, std::string& err, const DeviceCopy2D& copy_2d = {});
 
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //

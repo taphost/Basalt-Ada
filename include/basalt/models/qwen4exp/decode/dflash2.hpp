@@ -66,12 +66,13 @@ public:
     float* verify_tap_ptr(int slot);
 
     /// Commit `n_accepted` tapped rows from verify_tap_ptr(0..4) into DFlash2 KV at [pos0, pos0 + n_accepted).
-    bool commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream, std::string& err);
+    bool commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream, std::string& err, int store = -1);
 
     /// Commit `n_rows` tapped rows asynchronously on commit_stream_ once `after` completes, overlapping the LM head.
-    bool commit_after(cudaEvent_t after, int n_rows, int64_t pos0, cudaStream_t join_stream, std::string& err);
+    bool commit_after(cudaEvent_t after, int n_rows, int64_t pos0, cudaStream_t join_stream, std::string& err,
+                      int store = -1);
     /// Trim committed KV range after `commit_after` to the `n_kept` actually accepted rows.
-    void note_commit_kept(int n_kept, int64_t pos0);
+    void note_commit_kept(int n_kept, int64_t pos0, int store = -1);
     /// Warm commit_stream_ kernels on an idle device at startup so lazy module loads never stall a live window.
     bool warm_commit(cudaStream_t stream, std::string& err);
     /// Join any in-flight commit_stream_ work onto `stream`.
@@ -91,16 +92,18 @@ public:
                           cudaStream_t stream, std::string& err);
 
     /// Commit the overlapping tail of prefill chunk [p0, p0 + T) into DFlash2 KV.
-    bool commit_prefill(int64_t p0, int64_t T, int64_t prompt_end, cudaStream_t stream, std::string& err);
+    bool commit_prefill(int64_t p0, int64_t T, int64_t prompt_end, cudaStream_t stream, std::string& err,
+                        int store = -1);
 
     /// Run 5-layer causal block-diffusion drafting from `anchor` at `pos`, writing up to `max_drafts` tokens + confidences.
     bool draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out_ids, float* out_probs,
-               cudaStream_t stream, std::string& err, float temp = 0.0f, uint64_t seed = 0);
+               cudaStream_t stream, std::string& err, float temp = 0.0f, uint64_t seed = 0, int store = -1);
 
     /// Split draft into async GPU launch + wait so caller can overlap host emit/commit/adapt with GPU drafting.
     bool draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaStream_t stream, std::string& err,
-                      float temp = 0.0f, uint64_t seed = 0);
-    bool draft_wait(int max_drafts, int32_t* out_ids, float* out_probs, cudaStream_t stream, std::string& err);
+                      float temp = 0.0f, uint64_t seed = 0, int store = -1);
+    bool draft_wait(int max_drafts, int32_t* out_ids, float* out_probs, cudaStream_t stream, std::string& err,
+                    int store = -1);
 
     struct DraftReq {
         int store = 0;
@@ -117,6 +120,10 @@ public:
 
     void reset(int64_t resume_pos = 0);
     void reset_store(int store, int64_t resume_pos = 0);
+    /// A slot copy leaves its drafter's rings behind: start attention at `pos`; 0 clears the floor.
+    void forget_before(int store, int64_t pos);
+    /// Keep a copied slot's history contiguous when a prompt chunk only commits its tail.
+    void skip_prompt_gap(int store, int64_t tail);
     bool copy_store(int src_store, int dst_store, int64_t upto, cudaStream_t stream, std::string& err);
 
     uint64_t vram_bytes() const { return vram_bytes_; }

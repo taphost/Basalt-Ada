@@ -135,7 +135,7 @@ target_link_libraries(artifact INTERFACE platform warnings)
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under
 # src/models/<arch>/; `models` is the composition root that registers them. tools/check_model_layering.sh keeps
 # shared code from including src/models and models from including each other.
-add_library(model STATIC src/model/registry.cpp src/model/rope_flags.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
+add_library(model STATIC src/model/registry.cpp src/model/rope_flags.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model PUBLIC artifact warnings)
@@ -164,26 +164,21 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/decode.cpp
   src/models/qwen4exp/serve/batch.cpp
   src/models/qwen4exp/serve/qfn_commands.cpp
-  src/models/qwen4exp/serve/qfn_restore.cpp
-  src/models/qwen4exp/serve/qfn_image.cpp
-  src/models/qwen4exp/serve/qfn_prompt.cpp
-  src/models/qwen4exp/serve/qfn_finish.cpp
-  src/models/qwen4exp/serve/conversation.cpp
   src/models/qwen4exp/serve/kv.cpp
   src/models/qwen4exp/serve/loans.cpp
   src/models/qwen4exp/serve/loan_moves.cpp
   src/models/qwen4exp/serve/memory.cpp
   src/models/qwen4exp/serve/prompt.cpp
-  src/models/qwen4exp/serve/prompt_read.cpp
   src/models/qwen4exp/serve/prompt_split.cpp
-  src/models/qwen4exp/serve/prompt_windows.cpp
-  src/models/qwen4exp/serve/qfn_decode.cpp
-  src/models/qwen4exp/serve/slot_session.cpp
-  src/models/qwen4exp/serve/slots.cpp
+  src/models/qwen4exp/serve/qfn_session.cpp
+  src/models/qwen4exp/serve/qfn_slots.cpp
+  src/models/qwen4exp/serve/qfn_read.cpp
+  src/models/qwen4exp/serve/qfn_serve.cpp
+  src/models/qwen4exp/serve/qfn_solo.cpp
+  src/models/qwen4exp/serve/qfn_vision.cpp
   src/models/qwen4exp/serve/tier_profile.cpp
   src/models/qwen4exp/serve/tiers.cpp
   src/models/qwen4exp/serve/verify.cpp
-  src/models/qwen4exp/serve/vision.cpp
   src/models/qwen4exp/measure/gpu_modes.cpp
   src/models/qwen4exp/measure/dump_set.cpp
   src/models/qwen4exp/cli/options.cpp
@@ -244,6 +239,14 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_pin_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_pin_plan_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_pin_plan_test COMMAND qwen4exp_pin_plan_test)
+  add_executable(mtp_store_span_test tests/models/qwen4exp/mtp_store_span_test.cpp)
+  target_include_directories(mtp_store_span_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(mtp_store_span_test PRIVATE model_qwen4exp warnings)
+  basalt_cpu_test(NAME mtp_store_span_test COMMAND mtp_store_span_test)
+  add_executable(qwen4exp_slot_read_test tests/models/qwen4exp/serve/slot_read_test.cpp)
+  target_include_directories(qwen4exp_slot_read_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_slot_read_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_slot_read_test COMMAND qwen4exp_slot_read_test)
 endif()
 endif()
 
@@ -642,7 +645,7 @@ endif()
 # Defined in cmake/platform.cmake, included above with `warnings`.
 
 # ---- core (GPU runtime) ---------------------------------------------
-add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
+add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp src/core/trace_recorder.cpp
                              src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
@@ -1953,17 +1956,17 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME conv_cache_test COMMAND conv_cache_test)
   # a held conversation met against a prompt, the model's own pieces standing for the same bytes (header-only, CPU)
   add_executable(prefix_anchor_test tests/program/prefix_anchor_test.cpp)
-  target_include_directories(prefix_anchor_test PRIVATE src)
+  target_include_directories(prefix_anchor_test PRIVATE src include)
   target_link_libraries(prefix_anchor_test PRIVATE warnings)
   basalt_cpu_test(NAME prefix_anchor_test COMMAND prefix_anchor_test)
   # where a prompt read from token 0 places the chain's root: the system prompt's end, never the reply's header (CPU)
   add_executable(prompt_parts_test tests/program/prompt_parts_test.cpp)
-  target_include_directories(prompt_parts_test PRIVATE src)
+  target_include_directories(prompt_parts_test PRIVATE src include)
   target_link_libraries(prompt_parts_test PRIVATE warnings)
   basalt_cpu_test(NAME prompt_parts_test COMMAND prompt_parts_test)
   # a round's windows over a batch's rows: each slot's share and the first-fit groups (header-only, CPU)
   add_executable(batch_plan_test tests/program/batch_plan_test.cpp)
-  target_include_directories(batch_plan_test PRIVATE src)
+  target_include_directories(batch_plan_test PRIVATE src include)
   target_link_libraries(batch_plan_test PRIVATE warnings)
   basalt_cpu_test(NAME batch_plan_test COMMAND batch_plan_test)
   # which part of a held DeepSeek sequence the next prompt keeps (header-only, CPU)

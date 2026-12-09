@@ -178,9 +178,27 @@ bool Verifier::capture_commit(std::string& err) {
 
 void Verifier::set_commit_async(bool on) { g_commit_async = on; }
 
+bool Verifier::commit_defer(int n_keep, std::string& err) {
+    if (!commit_flush(err) || !commit(n_keep, err, 2)) return false;
+    commit_deferred_ = n_keep;
+    if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess) { err = "verify: commit event failed"; return false; }
+    go_recorded_ = true;
+    return true;
+}
+
+bool Verifier::commit_flush(std::string& err) {
+    if (commit_deferred_ == 0) return true;
+    const int n_keep = commit_deferred_;
+    commit_deferred_ = 0;
+    return commit(n_keep, err, 1);
+}
+
 bool Verifier::commit(int n_keep, std::string& err, int parts) {
+    if (!commit_flush(err)) return false;
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
+    const bool go_recorded = go_recorded_ && (parts & 1);
+    if (parts & 1) go_recorded_ = false;
     const Clock::time_point t0 = Clock::now();
     if (parts & 1) {
         h_commit_[0] = n_keep;
@@ -190,7 +208,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         h_commit_[2 + max_t_] = (int32_t) commit_epoch_;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         // after the window that produced the rows, on the commit's own stream
-        cudaEventRecord(ev_commit_go_, cs_);
+        if (!go_recorded) cudaEventRecord(ev_commit_go_, cs_);
         cudaStreamWaitEvent(cm_, ev_commit_go_, 0);
         decode_events().record(DecodeEvents::kCommitPre, cm_);
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cm_);
@@ -227,6 +245,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
 }
 
 bool Verifier::wait_commit(std::string& err) {
+    if (!commit_flush(err)) return false;
     if (commit_pending_ || lz_pending_) {
         const OnDevice on_device(device_);
         apply_lazy();

@@ -6,12 +6,14 @@
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "unicode_flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/qwen_forms.hpp"
+#include "basalt/core/elastic_kv.hpp"
 
 #ifdef BASALT_QWEN4EXP_HAS_KERNEL_STACK
 #include "qwen4exp_kernel_stack.hpp"
@@ -35,6 +37,20 @@ public:
     }
 
     int max_slots() const override { return kernels::kVerifyMaxT; }   // rows of a batch window
+    // The slots are state slots while the K/V backs from the elastic KV (the expert cache's tail gives way to cells as a
+    // conversation grows): every slot costs its recurrent state and its first cells, and the cache is sized for one
+    // conversation of the whole context.  A start whose K/V is not elastic (a layer split, --kv-resident, --vram-elastic,
+    // or a context the elastic base covers) holds every slot's cells whole.
+    bool pooled_slots(const program::CommonOptions& o) const override {
+        const size_t gb = o.gpu_mode.find_first_not_of(" \t"), ge = o.gpu_mode.find_last_not_of(" \t");
+        const bool split = gb != std::string::npos && o.gpu_mode.compare(gb, ge - gb + 1, "split") == 0;   // (--gpu-mode, as given)
+        const bool elastic = !split && o.kv_resident == 0 && !static_cast<const Options&>(o).vram_elastic &&
+                             static_cast<const Options&>(o).loop_path.empty() &&
+                             o.max_context > core::kElasticKvBaseBatch;
+        return elastic;
+    }
+    // the prompt path lends the expert cache's tail and the CPU pool, which the windows use: a read owns the card
+    bool reads_beside(const program::CommonOptions&) const override { return false; }
 
     // the prompt path's Gemm handles (prefill/gemm.cu) and the image encoder's set their workspace after their stream
     bool blas_own_workspaces() const override { return true; }
@@ -60,6 +76,10 @@ public:
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "qwen"}; }
 
     PreTokenizer pretokenizer() const override { return {"qwen35", program::tokenizer::pretok_qwen35}; }
+    // Qwen4 packs name `qwen4`: Qwen3.5's split, tiktoken-encoded (a piece that is a vocabulary entry is that token)
+    std::vector<PreTokenizer> pretokenizers() const override {
+        return {pretokenizer(), {"qwen4", program::tokenizer::pretok_qwen35, true}};
+    }
 
     model::TokenNames token_names() const override { return program::qwen_token_names(); }
 
@@ -77,7 +97,7 @@ public:
         if (o.model.empty() || !file.open(o.model, err)) return 0;
         core::ModelSources srcs;
         core::model_sources(file, srcs);
-        return !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty() ? 8 : 0;
+        return basalt::core::QfnDflash2::present(file) || (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) ? 8 : 0;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         return qwen4exp::finish_flags(static_cast<Options&>(o));

@@ -25,6 +25,7 @@ struct CommonOptions {
     std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
     int64_t max_new = 16;
     int64_t max_context = kDefaultContext;
+    int stall_seconds = 60;
     bool greedy = true;
     uint64_t seed = 0;
     int top_k = 20;
@@ -58,6 +59,7 @@ struct CommonOptions {
     /// for the models with an n-gram table
     std::string ple_io = "direct";
     int diag_rows = 0;
+    bool diag_mtp_drafter = false;     ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
     /// --diag-gpu-cut N: diagnostic, a two-card split's second card from layer N on, whatever the shares give (0: off)
     int diag_gpu_cut = 0;
     /// The engine's expert profile for the model (--expert-profile, else data/profiles/<key>.prof, cli::profile_key),
@@ -71,11 +73,13 @@ struct CommonOptions {
     /// --grammar on|off: a request's "grammar" key is enforced on the sampled tokens (the vocabulary is read from the
     /// pack at start).  Off: the key is ignored and the decode loop pays one pointer test per window.
     bool grammar = false;
+    bool more_samplers = false;
     bool kv_pool = true;               ///< --kv-pool on|off: a model with a KV pool backs every slot's cells from it (off: each slot's own, fixed)
     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id> [<id> ...]` lines, then `BDONE <slot> ...`).
     int batch = 0;
+    int max_running = 0;
     bool resident_budget_given = false;  // --resident-budget-gib on the command line
     bool pool_affinity_given = false;    // --pool-affinity on the command line
     bool pool_workers_given = false;     // --pool-workers on the command line
@@ -106,6 +110,7 @@ struct CommonOptions {
     /// of the drafter's drafts, where the draft policy expects it to pay (basalt/spec/draft_policy.hpp).  Read by the models
     /// that take --suffix-draft; 0 = the drafter only.
     int suffix_draft = 3;
+    bool reproducible = false;
     std::string spec_oracle;
     int draft_experts = 32;            ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
     int drafter_device = -1;           ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
@@ -146,11 +151,14 @@ struct CommonOptions {
     int conversation_cache_slots = 4;
     int64_t conversation_cache_min_free_mib = 2560;
     int conversation_cache_min_tokens = 0;   ///< --serve: park only conversations of at least N tokens (0 = park every one)
+    int conversation_cache_disk_min_tokens = -1;
     /// --serve: the folder of the disk tier (the server names one inside the model cache folder): a conversation
     /// that leaves the session or the RAM cache, and every one the process holds when it ends, is written there and
     /// read back when a prompt starts with it, after a restart too (conversation_store.hpp)
     std::string conversation_cache_dir;
     int64_t conversation_cache_disk_mib = 0;   ///< byte budget of the disk tier, least recently used first; above 0 turns it on
+    enum class ConversationEviction { Lru, Value };
+    ConversationEviction conversation_cache_eviction = ConversationEviction::Lru;
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;

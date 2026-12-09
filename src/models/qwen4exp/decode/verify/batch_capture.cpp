@@ -50,6 +50,11 @@ bool Verifier::capture_batch(int R, std::string& err) {
         return false;
     }
     if (!instantiate_batch(ex, graph, err, true)) {
+        if (err.find("out of memory") != std::string::npos && evict_batch_graph(R)) {
+            (void) cudaGetLastError();
+            ex = nullptr;
+            return capture_batch(R, err);
+        }
         if (pdl_try) return retry_plain(err);
         return false;
     }
@@ -133,7 +138,34 @@ bool Verifier::capture_commit_batch(int R, std::string& err) {
         err = std::string("verify: batch commit capture: ") + cudaGetErrorString(ce);
         return false;
     }
-    return instantiate_batch(cex, graph, err);
+    if (instantiate_batch(cex, graph, err)) return true;
+    if (err.find("out of memory") != std::string::npos && evict_batch_graph(R)) {
+        (void) cudaGetLastError();
+        cex = nullptr;
+        return capture_commit_batch(R, err);
+    }
+    return false;
+}
+
+bool Verifier::evict_batch_graph(int keep) {
+    int victim = -1;
+    uint64_t at = UINT64_MAX;
+    for (const auto& kv : exec_bm_) {
+        const int r = (int) ((kv.first >> 32) & 0x7fffffffu);
+        if (kv.second == nullptr || r == keep || r == last_t_) continue;
+        const auto u = bm_used_.find(r);
+        const uint64_t used = u == bm_used_.end() ? 0 : u->second;
+        if (used < at) { at = used; victim = r; }
+    }
+    if (victim < 0) return false;
+    (void) cudaDeviceSynchronize();
+    auto x = exec_bm_.find(bkey(victim));
+    if (x != exec_bm_.end()) { if (x->second != nullptr) cudaGraphExecDestroy(x->second); exec_bm_.erase(x); }
+    auto c = commit_bm_.find(victim);
+    if (c != commit_bm_.end()) { if (c->second != nullptr) cudaGraphExecDestroy(c->second); commit_bm_.erase(c); }
+    bm_used_.erase(victim);
+    basalt::log::info("basalt verify", "the device is full: the %d-row batch window's graphs are given up for the %d-row one's", victim, keep);
+    return true;
 }
 
 }  // namespace basalt::core

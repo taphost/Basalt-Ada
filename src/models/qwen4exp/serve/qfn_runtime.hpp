@@ -1,6 +1,8 @@
 // src/models/qwen4exp/serve/qfn_runtime.hpp - the persistent driver over startup's loaded engine.
 #pragma once
 
+#include "basalt/model/stage_tuner.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/state.hpp"
 #include "../load/engine_local.hpp"
@@ -14,7 +16,6 @@
 namespace basalt::core {
 class ModelFile;
 class MtpDrafter;
-class QfnDflash2;
 }  // namespace basalt::core
 namespace basalt::kernels { class PleTable; }
 namespace basalt::kernels::cpu { class ExpertPool; }
@@ -23,6 +24,9 @@ namespace basalt::vision { class CudaEncoder; }
 namespace basalt::models::qwen4exp {
 struct Options;
 namespace serve {
+
+/// The device memory the pool keeps free for batch window graphs beyond the reserve (a few row counts' graphs and commits).
+inline constexpr uint64_t kGraphHeadroom = 4ull * (28ull << 20);
 
 // All engine objects belong to startup and outlive run(). Callbacks borrow the same objects.
 struct Context {
@@ -63,10 +67,9 @@ struct Context {
     bool& slot0_is_solo;
     basalt::core::MtpDrafter& mtp;
     const bool& mtp_on;
+    basalt::core::QfnDflash2& dflash2;   ///< the block drafter, in place of the MTP (df_on)
+    const bool& df_on;
     const basalt::core::QsaState* const& mtp_kv;
-    basalt::core::QfnDflash2& dflash2;
-    const bool& dflash2_on;
-    const uint64_t window_arena_planned;   ///< the verify window's arena the auto cache was sized for (0: not sized)
     const int64_t& n_vocab;
     std::optional<basalt::program::grammar::PackVocab>& grammar_vocab;
     basalt::core::NativeHead& native_head;
@@ -94,6 +97,7 @@ struct Context {
     std::function<engine_local::SplitPart(int64_t, int64_t, int64_t)> split_part;
     std::function<std::string(int, const std::vector<int>&)> split_layers_text;
     const std::vector<int>& split_cuts;
+    basalt::model::StageTuner& split_tuner;
     int& split_stages;
     basalt::program::ExpertSpill& tier_spill;
     std::function<void()> report_expert_tiers;

@@ -42,9 +42,9 @@ int dispatch(Context& context) {
     auto& slot0_is_solo = *context.slot0_is_solo;
     auto& mtp = *context.mtp;
     auto& mtp_on = *context.mtp_on;
-    auto& mtp_kv = *context.mtp_kv;
     auto& dflash2 = *context.dflash2;
     auto& dflash2_on = *context.dflash2_on;
+    auto& mtp_kv = *context.mtp_kv;
     auto& n_vocab = *context.n_vocab;
     auto& grammar_vocab = *context.grammar_vocab;
     auto& native_head = *context.native_head;
@@ -73,6 +73,7 @@ int dispatch(Context& context) {
     auto& split_part = context.split_part;
     auto& split_layers_text = context.split_layers_text;
     auto& split_cuts = *context.split_cuts;
+    auto& split_tuner = *context.split_tuner;
     auto& split_stages = *context.split_stages;
 
     // Where the routed experts live, fastest tier first, and a warning when any of them is only in the file (decode
@@ -185,10 +186,9 @@ int dispatch(Context& context) {
             .slot0_is_solo = slot0_is_solo,
             .mtp = mtp,
             .mtp_on = mtp_on,
-            .mtp_kv = mtp_kv,
             .dflash2 = dflash2,
-            .dflash2_on = dflash2_on,
-            .window_arena_planned = window_arena_planned,
+            .df_on = dflash2_on,
+            .mtp_kv = mtp_kv,
             .n_vocab = n_vocab,
             .grammar_vocab = grammar_vocab,
             .native_head = native_head,
@@ -216,6 +216,7 @@ int dispatch(Context& context) {
             .split_part = split_part,
             .split_layers_text = split_layers_text,
             .split_cuts = split_cuts,
+            .split_tuner = split_tuner,
             .split_stages = split_stages,
             .tier_spill = tier_spill,
             .report_expert_tiers = report_expert_tiers,

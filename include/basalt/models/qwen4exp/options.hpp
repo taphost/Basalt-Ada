@@ -89,7 +89,9 @@ struct Options : CommonOptions {
     /// Drafter selection: auto (prefer dflash2 when present on single GPU, else mtp), dflash2, or mtp.
     std::string drafter = "auto";
     bool dflash2 = false;
+    int64_t prompt_split_finite_draft_rows() const { return mtp.empty() || dflash2 ? 0 : mtp_window; }
     int window_rows = 0;          ///< batch/solo verify window rows chosen by cache sizing (0 = auto)
+    int64_t window_graph_bytes = 0;
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// The share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the pinned arena while the
     /// CPU computes the rest (host-planned verify windows).  Set from the startup link probe.

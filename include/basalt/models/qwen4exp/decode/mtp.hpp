@@ -18,6 +18,7 @@
 //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
 #pragma once
 
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
@@ -137,12 +138,48 @@ public:
     /// as long as a store's over a host copy that every sequence's appends share.
     /// `cells[i]` (optional) is slot i's context, the main store's the full state's.  With a draft window a store
     /// keeps only its sequence's last cells (the window and a turn's roll-back), as a ring.
-    void set_stores(int n, std::vector<int64_t> cells = {}) { n_stores_ = n; store_cells_ = std::move(cells); }
+    void set_stores(int n, std::vector<int64_t> cells = {}, bool lazy = false) {
+        n_stores_ = n; store_cells_ = std::move(cells); lazy_stores_ = lazy;
+    }
     int main_store() const { return n_stores_; }
+    KvArena* store_arena(int id) const { return id >= 0 && (size_t) id < store_arena_.size() ? store_arena_[(size_t) id] : nullptr; }
+    void set_rope_offset(int id, int32_t offset) {
+        if (id >= 0) {
+            if ((size_t) id >= rope_off_.size()) rope_off_.resize((size_t) id + 1, 0);
+            rope_off_[(size_t) id] = offset;
+        }
+    }
     bool use_store(int id, std::string& err);
     bool use_main(std::string& err) { return use_store(n_stores_, err); }
-    /// Cells [0, cells) of sequence `from` into sequence `to`.
-    bool copy_store(int from, int to, int64_t cells, std::string& err);
+    /// Cells [0, cells) of sequence `from` into sequence `to`.  `held`: `from` may have run past `cells` (another slot
+    /// decoding on): only the pages it still keeps are copied, and the copy is refused when they miss the draft window
+    /// at `cells` (store_span).
+    bool copy_store(int from, int to, int64_t cells, std::string& err, bool held = false);
+    /// Host-only check of the source's draft window, including the rows copy_store would flush.
+    bool can_copy_store(int from, int64_t cells) const;
+    struct StoreSpan { int64_t first = 0; bool ok = true; };
+    static StoreSpan store_span(int64_t cells, int64_t low, int64_t ps, int64_t window, int64_t keep) {
+        StoreSpan s;
+        s.first = std::max<int64_t>(0, (cells + ps - 1) / ps - keep);
+        if (window <= 0) {
+            s.ok = low <= 0;
+            return s;
+        }
+        s.ok = std::max<int64_t>(0, cells - window - 64) >= low;
+        s.first = std::max(s.first, low / ps);
+        return s;
+    }
+    static int64_t held_from(int64_t low, int64_t lo, int64_t hi, int64_t ring, int64_t pages, int64_t ps) {
+        if (hi <= lo) return low;
+        low = std::min(low, lo);
+        if (ring > 0 && ring < pages) low = std::max(low, ((hi + ps - 1) / ps - ring) * ps);
+        return low;
+    }
+    static int64_t image_held_from(int64_t low, bool from_store, int64_t n1, int64_t ring, int64_t ps) {
+        return from_store ? std::max(low, std::max<int64_t>(0, n1 - ring) * ps) : low;
+    }
+    static int64_t restored_held_from(int64_t held, int64_t cells) { return held >= 0 ? held : cells; }
+    void restored_main(int64_t cells, int64_t held);
     /// Cells [0, cells) of sequence `id` as a conversation image of the working state's layout (the pages its store
     /// keeps; the others are the working state's bytes), leaving the working state on the sequence it holds.
     /// The device is idle.
@@ -165,6 +202,11 @@ public:
     /// sequence, in one pass.  The copy runs on the drafter's stream: `idle` before the rows' buffer is reused.
     bool defer_rows(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
     bool flush(int id, std::string& err);
+    int64_t kept_end(int id) const {
+        return id >= 0 && (size_t) id < pend_tok_.size() && !pend_tok_[(size_t) id].empty()
+                   ? pend_cell0_[(size_t) id] + (int64_t) pend_tok_[(size_t) id].size() : -1;
+    }
+    void drop_rows(int id) { if (id >= 0 && (size_t) id < pend_tok_.size()) pend_tok_[(size_t) id].clear(); }
     /// Diagnostic (gate spec_log): the top-k tokens and softmax probabilities of the last draft's step j, from the
     /// draft head's logits kept per step.  Returns the count written (0 when the diagnostic is off).
     int diag_top(int j, int k, int32_t* ids, float* probs) const;
@@ -291,13 +333,21 @@ private:
     // written, and the range of st_ not yet saved to its store
     struct KvArr { void* p = nullptr; uint64_t page_bytes = 0; };
     int kv_layout(KvArr* out) const;
-    void* store_ptr(int id, int i, const KvArr* lay) const { return id == cur_ ? lay[i].p : stores_[(size_t) id][(size_t) i]; }
-    std::vector<std::array<void*, 4>> stores_;
+    uint8_t* store_at(int id, int i, int64_t page) const {
+        return store_arena_[(size_t) id]->array(0) + (uint64_t) page * store_ps_ + store_off_[i];
+    }
+    std::vector<KvArena*> store_arena_;
+    int64_t store_mapped(int id) const;
+    uint64_t store_ps_ = 0, store_off_[4] = {};
+    bool lazy_stores_ = false;
+    std::vector<int32_t> rope_off_;
+    int32_t rope_off() const { return (size_t) cur_ < rope_off_.size() ? rope_off_[(size_t) cur_] : 0; }
     int n_stores_ = 0, cur_ = 0;
     std::vector<int64_t> store_hi_;
     std::vector<int64_t> store_cells_;   ///< set_stores: the slots' contexts
     std::vector<int64_t> store_pages_;   ///< pages each sequence can reach (the main store: all of st_'s)
     std::vector<int64_t> store_ring_;    ///< pages each store's buffer keeps: the sequence's last ones, page p at p % ring
+    std::vector<int64_t> store_lo_;
     /// cells below a sequence's end that a turn may roll back to and still find its draft window in the store
     static constexpr int64_t kStoreRollback = 16384;
     /// pages [a, b) of one sequence's K/V into another's; `*_work`: that side is the working state (all pages in place,
@@ -323,7 +373,7 @@ private:
     std::vector<float*> pend_R_;                  ///< per sequence: the deferred rows
     std::vector<std::vector<int32_t>> pend_tok_;  ///< their next tokens
     std::vector<int64_t> pend_cell0_;              ///< the first one's cell
-    void note_cells(int64_t lo, int64_t hi);
+    void note_cells(int64_t lo, int64_t hi, bool wrote = true);
     bool prefill_cur(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
 
     // mapped staging: tokens, step records (2*max_t rows), positions per head (2*max_t rows), the selected row,

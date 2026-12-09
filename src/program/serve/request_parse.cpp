@@ -105,8 +105,9 @@ Flow Request::parse() {
 
     if (req_bias_present) {
         std::string bias_error;
-        if (runtime_.o.batch > 0) bias_error = "continuous batching is not supported";
-        const bool ok = runtime_.o.batch <= 0 && basalt::core::parse_logit_bias(req_bias_text, (int) runtime_.n_vocab, req_bias, bias_error);
+        const bool slots_ok = runtime_.o.batch <= 0 || runtime_.slot_logit_bias();
+        if (!slots_ok) bias_error = "continuous batching is not supported";
+        const bool ok = slots_ok && basalt::core::parse_logit_bias(req_bias_text, (int) runtime_.n_vocab, req_bias, bias_error);
         if (!ok) { std::printf("ERR logit_bias: %s\n", bias_error.c_str()); return Flow::next; }
     }
 
@@ -125,7 +126,7 @@ Flow Request::parse() {
             const auto it = runtime_.gent_ids.find(std::strtoull(endp + 1, nullptr, 10));
             if (it != runtime_.gent_ids.end()) {
                 ids.assign(it->second.begin(), it->second.end());
-                runtime_.gent_ids.erase(it);
+                runtime_.gent_ids.erase(runtime_.gent_ids.begin(), std::next(it));
                 ids_ok = from_text = true;
             } else {
                 pe = "the tokenized prompt is gone";
@@ -140,15 +141,16 @@ Flow Request::parse() {
                 ids.assign(it->second.ids.begin(), it->second.ids.end());
                 std::vector<int64_t> more;
                 ids_ok = *after != '+' || cli::parse_i64_list(after + 1, more, pe);
-                if (!more.empty()) req_reply = (int64_t) it->second.ids.size();   // what follows the held prompt is the reply so far
+                if (!more.empty() && req_reply < 0) req_reply = (int64_t) it->second.ids.size();   // what follows the held prompt is the reply so far
                 ids.insert(ids.end(), more.begin(), more.end());
             }
         } else {
             ids_ok = cli::parse_i64_list(endp, ids, pe);
         }
     }
-    if (max_new < 1 || endp == nullptr || (geni && emb_path.empty()) || !ids_ok) {
-        std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
+    if (max_new < 1 || endp == nullptr || (geni && emb_path.empty()) || !ids_ok || ids.empty()) {
+        const char* why = !pe.empty() ? pe.c_str() : (max_new >= 1 && ids_ok && ids.empty() ? "prompt is empty" : "max_new");
+        std::printf("ERR bad request: %s\n", why);
         return Flow::next;
     }
     n = (int64_t) ids.size();

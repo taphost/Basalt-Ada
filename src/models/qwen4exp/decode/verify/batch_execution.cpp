@@ -25,11 +25,17 @@
 namespace basalt::core {
 using namespace verify_detail;
 
+uint64_t Verifier::batch_graph_charge() const {
+    const auto count = std::count_if(exec_bm_.begin(), exec_bm_.end(), [](const auto& entry) { return entry.second != nullptr; });
+    return (uint64_t) count * kBatchGraphBytes;
+}
+
 bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0,
                            std::string& err) {
     using namespace basalt::kernels;
+    if (!commit_flush(err)) return false;
     int R = 0;
-    for (int s = 0; s < S && s < 9; ++s) R += lens != nullptr ? lens[s] : 1;
+    for (int s = 0; s < S; ++s) R += lens != nullptr ? lens[s] : 1;
     if (S < 1 || S > max_t_ || R < S || R > max_t_) {
         err = "verify: batch rows out of range (init_slots)";
         return false;
@@ -76,9 +82,10 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             const int64_t pos = pos0[sg] + j;
             h_tok_[t] = tokens[t];
             qsa_step_fill(h_step_ + t * kStepCount, pos, s);
-            for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) pos;
-            for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = (int32_t) pos;
-            for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = (int32_t) pos;
+            const int32_t rope_pos = (int32_t) pos + ((size_t) slots[sg] < slot_rope_off_.size() ? slot_rope_off_[(size_t) slots[sg]] : 0);
+            for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rope_pos;
+            for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_pos;
+            for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_pos;
             if (do_ple) {
                 ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
                 prev[0] = prev[1];
@@ -107,6 +114,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     last_t_ = R;
     last_nseg_ = S;
     last_batch_ = true;
+    bm_used_[R] = ++bm_tick_;
     ms_host += ms_since(t0);
     return true;
 }
@@ -206,6 +214,7 @@ bool Verifier::commit_slots(const int* n_keep, std::string& err) {
 }
 
 bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
+    if (!commit_flush(err)) return false;
     const OnDevice on_device(device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
     commit_t0_ = Clock::now();

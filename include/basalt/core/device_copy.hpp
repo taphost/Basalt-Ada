@@ -7,6 +7,8 @@
 
 #include <cstddef>
 
+#include "basalt/log.hpp"
+
 namespace basalt::core {
 
 /// Whether any CUDA device of this process is an integrated GPU (cudaDevAttrIntegrated), asked once.
@@ -42,6 +44,16 @@ inline cudaError_t device_copy(void* dst, const void* src, size_t count, cudaMem
     if (e != cudaSuccess || kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDeviceToDevice || !any_integrated_device())
         return e;
     return cudaStreamSynchronize(nullptr);   // the default stream: the staged bytes have reached the device
+}
+
+/// A checkpoint: the whole device synchronized, then the latch drained.  An error that surfaced since the last
+/// checkpoint is reported under `what` instead of at the next sync point.
+inline bool cuda_checkpoint(const char* what) {
+    const cudaError_t s = cudaDeviceSynchronize();
+    const cudaError_t l = cudaGetLastError();
+    if (s == cudaSuccess && l == cudaSuccess) return true;
+    basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(s != cudaSuccess ? s : l));
+    return false;
 }
 
 }  // namespace basalt::core

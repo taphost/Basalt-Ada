@@ -30,6 +30,13 @@
 namespace basalt::core {
 using namespace verify_detail;
 
+bool Verifier::link_stamps(std::vector<unsigned long long>& out) {
+    if (link_st_ == nullptr) return false;
+    out.assign((size_t) (le_ - lb_) * 2, 0);
+    const OnDevice on_device(device_);
+    return cudaMemcpy(out.data(), link_st_, out.size() * 8, cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
 int Verifier::dm_rows() const {
     const int k = ss_ != nullptr ? std::max(1, (int) ss_->k) : 10;
     return peer_ != nullptr ? basalt::kernels::kVerifyDmMaxT

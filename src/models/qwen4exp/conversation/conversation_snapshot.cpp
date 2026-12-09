@@ -112,9 +112,11 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
 
 // An elastic state backs only a prefix of its cells; a copy past it would fault inside the driver.
 bool backed(const QsaState& st, const Layout& l, std::string& error) {
-    if (!st.kv_arena || st.kv_arena->cells() >= l.cells) return true;
+    int64_t have = st.kv_arena ? st.kv_arena->cells() : l.cells;
+    if (st.kv_group) have = std::min(have, st.kv_group->cells());
+    if (have >= l.cells) return true;
     error = "conversation snapshot: " + std::to_string((long long) l.cells) + " cells to copy, " +
-            std::to_string((long long) st.kv_arena->cells()) + " backed";
+            std::to_string((long long) have) + " backed";
     return false;
 }
 
@@ -126,6 +128,36 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     if (e == cudaSuccess) return true;
     error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
     return false;
+}
+
+bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* image, size_t n, size_t at, std::string& error) {
+    if (!n) return true;
+    if (stride == page || page == 0) return to_dev ? transfer(static_cast<uint8_t*>(dev) + at, image, n, error)
+                                                   : transfer(image, static_cast<const uint8_t*>(dev) + at, n, error);
+    if (!dev || !image) { error = "conversation snapshot: missing state buffer"; return false; }
+    const auto copy2d = [&](size_t first, size_t offset, size_t width, size_t height, size_t done) {
+        uint8_t* d = static_cast<uint8_t*>(dev) + first * stride + offset;
+        uint8_t* h = static_cast<uint8_t*>(image) + done;
+        const cudaError_t e = to_dev ? cudaMemcpy2D(d, stride, h, page, width, height, cudaMemcpyDefault)
+                                     : cudaMemcpy2D(h, page, d, stride, width, height, cudaMemcpyDefault);
+        if (e == cudaSuccess) return true;
+        error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+        return false;
+    };
+    size_t done = 0;
+    while (done < n) {
+        const size_t pos = at + done, pg = pos / page, off = pos % page;
+        if (off != 0 || n - done < page) {
+            const size_t w = std::min(page - off, n - done);
+            if (!copy2d(pg, off, w, 1, done)) return false;
+            done += w;
+        } else {
+            const size_t h = (n - done) / page;
+            if (!copy2d(pg, 0, page, h, done)) return false;
+            done += h * page;
+        }
+    }
+    return true;
 }
 } // namespace
 
@@ -180,8 +212,10 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         dst[i]->resize_for_overwrite(sizes[i]);   // every new byte is copied in below
+        const size_t pg = i < 4 && l.cells ? (sizes[i] / size_t(l.cells)) * size_t(l.page_size) : 0;
+        const size_t mul = (i < 4 && st.kv_mode != 1 && st.page_mul > 1 && st.kv_group != nullptr) ? size_t(st.page_mul) : 1;
         if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                return transfer(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error);
+                return paged_transfer(false, const_cast<void*>(src[i]), pg, pg * mul, p, n, at, error);
             })) return false;
         if (reused_bytes) *reused_bytes += keep;
     }
@@ -236,10 +270,13 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (!layout(st, g, upto, index, l, error) || !backed(st, l, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
-    for (size_t i = 0; i < src.size(); ++i)
+    for (size_t i = 0; i < src.size(); ++i) {
+        const size_t pg = i < 4 && l.cells ? (src[i]->size() / size_t(l.cells)) * size_t(l.page_size) : 0;
+        const size_t mul = (i < 4 && st.kv_mode != 1 && st.page_mul > 1 && st.kv_group != nullptr) ? size_t(st.page_mul) : 1;
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+                return paged_transfer(true, dst[i], pg, pg * mul, const_cast<uint8_t*>(p), n, at, error);
             })) return false;
+    }
     return settle_resident(st, g, upto, error);
 }
 
@@ -260,7 +297,15 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     const std::array<size_t,5> sizes = {a.data, a.value_data, a.scales, a.value_scales, a.pooled};
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
-        if (!transfer(dst[i], src[i], sizes[i], error)) return false;
+        const size_t pg = i < 4 && a.cells ? (sizes[i] / size_t(a.cells)) * size_t(a.page_size) : 0;
+        const size_t sm = (i < 4 && from.kv_mode != 1 && from.page_mul > 1 && from.kv_group != nullptr) ? size_t(from.page_mul) : 1;
+        const size_t dm = (i < 4 && to.kv_mode != 1 && to.page_mul > 1 && to.kv_group != nullptr) ? size_t(to.page_mul) : 1;
+        if (sm == 1 && dm == 1) {
+            if (!transfer(dst[i], src[i], sizes[i], error)) return false;
+        } else if (sizes[i] > 0 && pg > 0) {
+            const cudaError_t e = cudaMemcpy2D(dst[i], pg * dm, src[i], pg * sm, pg, sizes[i] / pg, cudaMemcpyDefault);
+            if (e != cudaSuccess) { error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e); return false; }
+        }
     }
     return settle_resident(to, g, upto, error);
 }

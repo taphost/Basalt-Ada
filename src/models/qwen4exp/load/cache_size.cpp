@@ -4,6 +4,8 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "models/qwen4exp/cli/kv_batch.hpp"
+#include "../serve/qfn_runtime.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
 #include "window_rows.hpp"
@@ -332,8 +334,9 @@ int cache_size(Context& context) {
     // the elastic KV: what the sessions' unbacked cells would take is the cache's tail, lent back to them on demand,
     // including the reserve that a grow must keep free above it (#1406)
     if (kv_floor > 0) {
+        const bool windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
         xcache.set_elastic_tail(basalt::program::kv_tail_bytes(
-            (int64_t) kv_unbacked, (int64_t) o.vram_reserve_mib << 20, 0,
+            (int64_t) kv_unbacked, (int64_t) o.vram_reserve_mib << 20, windows ? (int64_t) serve::kGraphHeadroom : 0,
             (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1)));
     }
     if (o.expert_cache > 0) {

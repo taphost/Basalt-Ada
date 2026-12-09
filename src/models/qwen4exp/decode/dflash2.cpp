@@ -239,6 +239,24 @@ void QfnDflash2::reset(int64_t resume_pos) {
     reset_store(main_store(), resume_pos);
 }
 
+void QfnDflash2::forget_before(int store, int64_t pos) {
+    if (store < 0 || store >= (int) stores_.size()) return;
+    if (commit_pending_ && commit_store_ == store && commit_stream_) {
+        cudaStreamSynchronize(commit_stream_);
+        commit_pending_ = false;
+        commit_next_l_ = 0;
+    }
+    Store& st = stores_[(size_t) store];
+    st.kv_start = std::max<int64_t>(pos, 0);
+    if (pos > 0) st.kv_pos = std::max(st.kv_pos, st.kv_start);
+}
+
+void QfnDflash2::skip_prompt_gap(int store, int64_t tail) {
+    if (store < 0 || store >= (int) stores_.size()) return;
+    Store& st = stores_[(size_t) store];
+    if (st.kv_start > 0) st.kv_start = std::max(st.kv_start, tail);
+}
+
 bool QfnDflash2::copy_store(int src_store, int dst_store, int64_t upto, cudaStream_t stream, std::string& err) {
     if (!loaded_) return true;
     if (src_store < 0 || src_store >= (int) stores_.size() || dst_store < 0 || dst_store >= (int) stores_.size()) {
@@ -717,7 +735,7 @@ bool QfnDflash2::commit_kv_from_acc(int store, int n, int64_t pos0, cudaStream_t
                                          ring_cap_);
     }
     st.kv_pos = pos0 + n;
-    st.kv_start = std::max(st.kv_start, st.kv_pos - sliding_window_);
+    st.kv_start = std::max<int64_t>(std::min(st.kv_start, pos0), st.kv_pos - sliding_window_);
     const cudaError_t e = cudaPeekAtLastError();
     if (e != cudaSuccess) {
         err = std::string("dflash2 commit_kv: ") + cudaGetErrorString(e);
@@ -794,8 +812,13 @@ void QfnDflash2::project_verify_taps(int n_rows, int64_t pos0, cudaStream_t stre
     }
 }
 
-bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream, std::string& err) {
+bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream, std::string& err, int store) {
     if (!loaded_ || n_accepted <= 0) return true;
+    const int st_idx = store < 0 ? main_store() : store;
+    if (st_idx < 0 || st_idx >= (int) stores_.size()) {
+        err = "dflash2 commit_verify: invalid store";
+        return false;
+    }
     if (n_accepted > max_verify_S_) {
         err = "dflash2 commit_verify: n_accepted exceeds max_verify_S";
         return false;
@@ -808,7 +831,7 @@ bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream
     }
 
     project_verify_taps(n_accepted, pos0, commit_stream_);
-    commit_store_ = main_store();
+    commit_store_ = st_idx;
     commit_n_ = n_accepted;
     commit_pos0_ = pos0;
     commit_next_l_ = 0;
@@ -824,8 +847,14 @@ bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream
     return true;
 }
 
-bool QfnDflash2::commit_after(cudaEvent_t after, int n_rows, int64_t pos0, cudaStream_t join_stream, std::string& err) {
+bool QfnDflash2::commit_after(cudaEvent_t after, int n_rows, int64_t pos0, cudaStream_t join_stream, std::string& err,
+                              int store) {
     if (!loaded_ || n_rows <= 0) return true;
+    const int st_idx = store < 0 ? main_store() : store;
+    if (st_idx < 0 || st_idx >= (int) stores_.size()) {
+        err = "dflash2 commit_after: invalid store";
+        return false;
+    }
     if (n_rows > max_verify_S_) {
         err = "dflash2 commit_after: n_rows exceeds max_verify_S";
         return false;
@@ -837,7 +866,7 @@ bool QfnDflash2::commit_after(cudaEvent_t after, int n_rows, int64_t pos0, cudaS
     }
 
     project_verify_taps(n_rows, pos0, commit_stream_);
-    commit_store_ = main_store();
+    commit_store_ = st_idx;
     commit_n_ = n_rows;
     commit_pos0_ = pos0;
     commit_next_l_ = 0;
@@ -859,9 +888,11 @@ bool QfnDflash2::commit_after(cudaEvent_t after, int n_rows, int64_t pos0, cudaS
     return true;
 }
 
-void QfnDflash2::note_commit_kept(int n_kept, int64_t pos0) {
+void QfnDflash2::note_commit_kept(int n_kept, int64_t pos0, int store) {
     if (!loaded_) return;
-    Store& st = stores_[(size_t) main_store()];
+    const int st_idx = store < 0 ? main_store() : store;
+    if (st_idx < 0 || st_idx >= (int) stores_.size()) return;
+    Store& st = stores_[(size_t) st_idx];
     st.kv_pos = pos0 + std::max(0, n_kept);
     st.kv_start = std::max(st.kv_start, st.kv_pos - sliding_window_);
 }
@@ -972,8 +1003,14 @@ bool QfnDflash2::prefill_tap_bf16(int slot, const uint16_t* mixed_bf, int64_t T,
     return true;
 }
 
-bool QfnDflash2::commit_prefill(int64_t p0, int64_t T, int64_t prompt_end, cudaStream_t stream, std::string& err) {
+bool QfnDflash2::commit_prefill(int64_t p0, int64_t T, int64_t prompt_end, cudaStream_t stream, std::string& err,
+                                int store) {
     if (!loaded_) return true;
+    const int st_idx = store < 0 ? main_store() : store;
+    if (st_idx < 0 || st_idx >= (int) stores_.size()) {
+        err = "dflash2 commit_prefill: invalid store";
+        return false;
+    }
     if (!join_commit(stream, err)) return false;
     const int64_t keep_from = std::max<int64_t>(0, prompt_end - sliding_window_);
     const int64_t ov_a = std::max(p0, keep_from);
@@ -1000,7 +1037,7 @@ bool QfnDflash2::commit_prefill(int64_t p0, int64_t T, int64_t prompt_end, cudaS
             call.m[0] = {fc_[(size_t) j], hidden_size_, nullptr, d_acc_, hidden_size_};
             wg::gemm(call, d_act_, c, wg_ws_, stream);
         }
-        if (!commit_kv_from_acc(main_store(), c, ov_a + off, stream, err)) return false;
+        if (!commit_kv_from_acc(st_idx, c, ov_a + off, stream, err)) return false;
     }
     return true;
 }
@@ -1149,7 +1186,7 @@ void QfnDflash2::run_draft_part(int k, const NativeEmbed* emb, int n_draft, int 
 }
 
 bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaStream_t stream, std::string& err,
-                              float temp, uint64_t seed) {
+                              float temp, uint64_t seed, int store_arg) {
     if (!loaded_) {
         err = "dflash2: not loaded";
         return false;
@@ -1163,7 +1200,11 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
     const int B = block_size_;  // 8
     const int D1 = B - 1;
     const int H = hidden_size_;
-    const int store = main_store();
+    const int store = store_arg < 0 ? main_store() : store_arg;
+    if (store < 0 || store >= (int) stores_.size()) {
+        err = "dflash2 draft_launch: invalid store";
+        return false;
+    }
     Store& st = stores_[(size_t) store];
 
     if (!mask_x_set_) {
@@ -1278,7 +1319,8 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
     return true;
 }
 
-bool QfnDflash2::draft_wait(int max_drafts, int32_t* out_ids, float* out_probs, cudaStream_t stream, std::string& err) {
+bool QfnDflash2::draft_wait(int max_drafts, int32_t* out_ids, float* out_probs, cudaStream_t stream, std::string& err,
+                            int store_arg) {
     const int n_draft = std::min(block_size_ - 1, max_drafts);
     if (n_draft <= 0) return true;
     const cudaError_t e = cudaStreamSynchronize(stream);
@@ -1286,7 +1328,11 @@ bool QfnDflash2::draft_wait(int max_drafts, int32_t* out_ids, float* out_probs, 
         err = std::string("dflash2 draft sync: ") + cudaGetErrorString(e);
         return false;
     }
-    const int store = main_store();
+    const int store = store_arg < 0 ? main_store() : store_arg;
+    if (store < 0 || store >= (int) stores_.size()) {
+        err = "dflash2 draft_wait: invalid store";
+        return false;
+    }
     const int D1 = std::max(1, block_size_ - 1);
     std::memcpy(out_ids, h_out_ids_ + (size_t) store * (size_t) D1, (size_t) n_draft * sizeof(int32_t));
     std::memcpy(out_probs, h_out_probs_ + (size_t) store * (size_t) D1, (size_t) n_draft * sizeof(float));
@@ -1294,9 +1340,9 @@ bool QfnDflash2::draft_wait(int max_drafts, int32_t* out_ids, float* out_probs, 
 }
 
 bool QfnDflash2::draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out_ids, float* out_probs,
-                       cudaStream_t stream, std::string& err, float temp, uint64_t seed) {
-    return draft_launch(anchor, pos, max_drafts, stream, err, temp, seed) &&
-           draft_wait(max_drafts, out_ids, out_probs, stream, err);
+                       cudaStream_t stream, std::string& err, float temp, uint64_t seed, int store) {
+    return draft_launch(anchor, pos, max_drafts, stream, err, temp, seed, store) &&
+           draft_wait(max_drafts, out_ids, out_probs, stream, err, store);
 }
 
 bool QfnDflash2::draft_batch(const DraftReq* reqs, int n_reqs, cudaStream_t stream, std::string& err) {
