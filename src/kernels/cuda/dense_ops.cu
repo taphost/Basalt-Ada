@@ -1,8 +1,11 @@
 // src/kernels/cuda/dense_ops.cu - see include/basalt/kernels/dense_ops.hpp.
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
+#include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
+#define GGML_COMMON_DECL_CUDA
+#include "basalt/ggml/ggml_common.h"
 #include "philox.cuh"
 
 #include <cooperative_groups.h>
@@ -10,6 +13,8 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+
+#include <type_traits>
 
 #include <algorithm>
 #include <cmath>
@@ -119,6 +124,17 @@ __global__ void swiglu_bf16_kernel(const float* g, const float* u, uint16_t* h, 
     const int64_t r = i / width, c = i % width;
     const float gv = g[r * ld + c] * 1.0f, uv = u[r * ld + c] * 1.0f;
     h[i] = __bfloat16_as_ushort(__float2bfloat16_rn(gv / (1.0f + expf(-gv)) * uv));
+}
+
+__global__ void swiglu_clamped_kernel(const float* g, const float* u, float limit, float* h, int64_t rows,
+                                      int64_t width, int64_t ld) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * width) return;
+    const int64_t r = i / width, c = i % width;
+    const float gv = fminf(g[r * ld + c], limit), uv = fminf(fmaxf(u[r * ld + c], -limit), limit);
+    h[i] = gv / (1.0f + expf(-gv)) * uv;
 }
 
 // y[t][n] = sum_k x[t][k] w[n][k], x fp32, w BF16, on tf32 tensor cores (mma m16n8k8): a warp per 16 rows x 48 outputs.
@@ -380,15 +396,17 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES - its
 // bf16_gdn_gating_proj_gemm_mma fuses the same gating into the a/b projection's epilogue over a split K.
 constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
-constexpr int GP_HV = 48, GP_S = 8, GP_TT = 64, GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
-// In: FP32 x (two BF16 terms) or BF16 x (exact: one term)
+constexpr int GP_TT = 64;
 #if BASALT_CUDA_CC >= 90
-template <class In>
+constexpr int GP_S = 8;
+// In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (48 or 32)
+template <class In, int GP_HV>
 __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
                            const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int64_t T,
                            int64_t K) {
     namespace cg = cooperative_groups;
+    constexpr int GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
     __shared__ __align__(16) float part[GP_TT * GP_LD];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int rank = blockIdx.z;
@@ -489,6 +507,103 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
 }
+#else
+template <class In, int GP_HV>
+__global__ void __launch_bounds__(128)
+    gdn_gating_proj_ada_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
+                               const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta,
+                               int64_t T, int64_t K) {
+    constexpr int GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
+    __shared__ __align__(16) float part[GP_TT * GP_LD];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+    const int64_t tile0 = (int64_t) blockIdx.x * GP_TT, t0 = tile0 + warp * 16;
+    const int64_t ta = min(t0 + g, T - 1), tb = min(t0 + g + 8, T - 1);
+    const In* xa = x + ta * K + 8 * c;
+    const In* xb = x + tb * K + 8 * c;
+    const uint16_t* wp = w + (int64_t) g * K + 8 * c;
+    float acc[GP_NF][4] = {};
+    float4 qx[GP_AHEAD][4];
+    uint4 qw[GP_AHEAD][GP_NF];
+    auto fetch = [&](int d, int64_t k) {
+        if constexpr (sizeof(In) == 4) {
+            qx[d][0] = *reinterpret_cast<const float4*>(xa + k);
+            qx[d][1] = *reinterpret_cast<const float4*>(xa + k + 4);
+            qx[d][2] = *reinterpret_cast<const float4*>(xb + k);
+            qx[d][3] = *reinterpret_cast<const float4*>(xb + k + 4);
+        } else {
+            const uint4 ua = *reinterpret_cast<const uint4*>(xa + k), ub = *reinterpret_cast<const uint4*>(xb + k);
+            qx[d][0] = *reinterpret_cast<const float4*>(&ua);
+            qx[d][2] = *reinterpret_cast<const float4*>(&ub);
+        }
+#pragma unroll
+        for (int j = 0; j < GP_NF; ++j) qw[d][j] = *reinterpret_cast<const uint4*>(wp + (int64_t) 8 * j * K + k);
+    };
+    auto bf2 = [](float lo, float hi) { return __floats2bfloat162_rn(lo, hi); };
+    auto bits = [](__nv_bfloat162 v) { return *reinterpret_cast<unsigned*>(&v); };
+#pragma unroll
+    for (int d = 0; d < GP_AHEAD; ++d) fetch(d, 32 * d);
+    for (int64_t k = 0; k < K; k += 32 * GP_AHEAD) {
+#pragma unroll
+        for (int d = 0; d < GP_AHEAD; ++d) {
+            float4 fx[4];
+            uint4 wv[GP_NF];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) fx[i] = qx[d][i];
+#pragma unroll
+            for (int j = 0; j < GP_NF; ++j) wv[j] = qw[d][j];
+            if (k + 32 * (GP_AHEAD + d) < K) fetch(d, k + 32 * (GP_AHEAD + d));
+#pragma unroll
+            for (int step = 0; step < 2; ++step) {
+                if constexpr (sizeof(In) == 2) {
+                    const uint4 ua = *reinterpret_cast<const uint4*>(&fx[0]), ub = *reinterpret_cast<const uint4*>(&fx[2]);
+                    const unsigned h0 = step ? ua.z : ua.x, h1 = step ? ub.z : ub.x, h2 = step ? ua.w : ua.y, h3 = step ? ub.w : ub.y;
+#pragma unroll
+                    for (int j = 0; j < GP_NF; ++j) {
+                        const unsigned b0 = step ? wv[j].z : wv[j].x, b1 = step ? wv[j].w : wv[j].y;
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                     : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
+                                     : "r"(h0), "r"(h1), "r"(h2), "r"(h3), "r"(b0), "r"(b1));
+                    }
+                    continue;
+                }
+                const float4 xa4 = fx[step], xb4 = fx[2 + step];
+                const __nv_bfloat162 ha0 = bf2(xa4.x, xa4.y), ha1 = bf2(xa4.z, xa4.w);
+                const __nv_bfloat162 hb0 = bf2(xb4.x, xb4.y), hb1 = bf2(xb4.z, xb4.w);
+                const unsigned hi0 = bits(ha0), hi1 = bits(hb0), hi2 = bits(ha1), hi3 = bits(hb1);
+                const unsigned lo0 = bits(bf2(xa4.x - __low2float(ha0), xa4.y - __high2float(ha0)));
+                const unsigned lo1 = bits(bf2(xb4.x - __low2float(hb0), xb4.y - __high2float(hb0)));
+                const unsigned lo2 = bits(bf2(xa4.z - __low2float(ha1), xa4.w - __high2float(ha1)));
+                const unsigned lo3 = bits(bf2(xb4.z - __low2float(hb1), xb4.w - __high2float(hb1)));
+#pragma unroll
+                for (int j = 0; j < GP_NF; ++j) {
+                    const unsigned b0 = step ? wv[j].z : wv[j].x, b1 = step ? wv[j].w : wv[j].y;
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
+                                 : "r"(lo0), "r"(lo1), "r"(lo2), "r"(lo3), "r"(b0), "r"(b1));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
+                                 : "r"(hi0), "r"(hi1), "r"(hi2), "r"(hi3), "r"(b0), "r"(b1));
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < GP_NF; ++j) {
+        *reinterpret_cast<float2*>(part + (warp * 16 + g) * GP_LD + 8 * j + 2 * c) = make_float2(acc[j][0], acc[j][1]);
+        *reinterpret_cast<float2*>(part + (warp * 16 + g + 8) * GP_LD + 8 * j + 2 * c) = make_float2(acc[j][2], acc[j][3]);
+    }
+    __syncthreads();
+    for (int idx = tid; idx < GP_TT * GP_HV; idx += 128) {
+        const int tl = idx / GP_HV, h = idx % GP_HV;
+        const int64_t t = tile0 + tl;
+        if (t >= T) continue;
+        const float a = part[tl * GP_LD + h];
+        const float b = part[tl * GP_LD + GP_HV + h];
+        const float v = a + dt[h];
+        gate[t * GP_HV + h] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
+        beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
+    }
+}
 #endif  // BASALT_CUDA_CC >= 90
 
 // Block (row t, head j): j < n_head a query head, else a key/value head; one thread per head dim.
@@ -496,19 +611,55 @@ __device__ __forceinline__ float ldf(const float* p) { return *p; }
 __device__ __forceinline__ float ldf(const __nv_bfloat16* p) { return __bfloat162float(*p); }
 __device__ __forceinline__ void stf(float* p, float v) { *p = v; }
 __device__ __forceinline__ void stf(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
-template <int HDW, class In = float, class QO = float>
+// no segment table: the call's rows are one window's
+struct NoPrepSegs {};
+// device-resident segment table: shared metadata plus this layer's KV pointers at stride `kv_stride`
+struct DevPrepSegs {
+    const AttnBatchMeta* meta = nullptr;
+    const AttnSegKv* kv = nullptr;
+    int kv_stride = 1;
+};
+template <int HDW, class In = float, class QO = float, class Segs = NoPrepSegs>
 // (launched through launch_pdl: the earlier kernels' outputs are read after pdl_wait, so they are not __restrict__)
 __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, const In* k, const In* v,
                                                             const float* __restrict__ q_norm,
                                                             const float* __restrict__ k_norm, float eps, RopeSpec rope,
                                                             const int32_t* pos, int n_head, int n_kv, QO* q_out,
                                                             __half* k_cache, __half* v_cache, int64_t cell0, int q_stride,
-                                                            int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv) {
+                                                            int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv,
+                                                            Segs segs) {
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float red[HDW / 32];
     __shared__ float xs[HDW], ks8[HDW], vs8[HDW];
-    const int64_t t = blockIdx.x;
+    int64_t t = blockIdx.x;
+    // a batch window's row t: its inputs and outputs at row t, its cells those of its segment's session from the segment's
+    // first position (the same arithmetic as the segment's own launch)
+    int64_t seg_t = t;
+    int64_t seg_cell0 = cell0;
+    if constexpr (!std::is_same_v<Segs, NoPrepSegs>) {
+        int sk = 0;
+        if constexpr (std::is_same_v<Segs, DevPrepSegs>) {
+            const AttnBatchMeta& m = *segs.meta;
+            while (sk + 1 < m.n && t >= m.row0[sk + 1]) ++sk;
+            seg_t = t - m.row0[sk];
+            const AttnSegKv& kv = segs.kv[(size_t) sk * (size_t) segs.kv_stride];
+            k_cache = (__half*) kv.kc;
+            v_cache = (__half*) kv.vc;
+            cell0_dev = m.pos0 + sk;
+            q8 = kv.q8;
+            far_kv = kv.far_kv;
+        } else {
+            while (sk + 1 < segs.n && t >= segs.row0[sk + 1]) ++sk;
+            seg_t = t - segs.row0[sk];
+            k_cache = (__half*) segs.kc[sk];
+            v_cache = (__half*) segs.vc[sk];
+            cell0_dev = segs.cell0[sk];
+            seg_cell0 = segs.cell_host[sk];
+            q8 = segs.q8[sk];
+            far_kv = segs.far_kv[sk];
+        }
+    }
     const int j = blockIdx.y, d = threadIdx.x;
     const bool is_q = j < n_head;
     const int head = is_q ? j : j - n_head;
@@ -531,40 +682,55 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
         y = d < half ? y * cs - xs[d + half] * sn : y * cs + xs[d - half] * sn;
     }
     // an NVFP4 cache holds the keys turned by the Hadamard transform, so the queries read against it are turned too (the
-    // transform is orthonormal: every dot product is the same); the whole block takes this branch or none of it
+    // transform is orthonormal: every dot product is the same); K8V5 turns K, V and every query alike. The whole block
+    // takes this branch or none of it.
     if constexpr (HDW == 256) {
-        if (q8.fp4) y = kv4_hadamard256(y, xs, d);
+        if (q8.fp4 || q8.k8v5) y = kv4_hadamard256(y, xs, d);
     }
     if (is_q) {
         stf(q_out + (t * n_head + head) * HDW + d, y);
         return;
     }
-    const int64_t c0 = cell0_dev ? (int64_t) *cell0_dev : cell0;
-    int64_t cell = cap > 0 ? (c0 + t) % cap : c0 + t;
+    const int64_t c0 = cell0_dev ? (int64_t) *cell0_dev : seg_cell0;
+    int64_t cell = cap > 0 ? (c0 + seg_t) % cap : c0 + seg_t;
     const bool fa = cell >= far_kv.at;   // a split cache's far cell: its row in the far buffers
     if (fa) cell -= far_kv.at;
-    const int64_t at = (cell * n_kv + head) * HDW + d;
     const float vv = ldf(v + (t * n_kv + head) * HDW + d);
     if (!q8.k) {
-        (fa ? (__half*) far_kv.k : k_cache)[at] = __float2half_rn(y);
-        (fa ? (__half*) far_kv.v : v_cache)[at] = __float2half_rn(vv);
+        kv_head(fa ? (__half*) far_kv.k : k_cache, fa ? 0 : q8.cs, cell, n_kv, head, HDW)[d] = __float2half_rn(y);
+        kv_head(fa ? (__half*) far_kv.v : v_cache, fa ? 0 : q8.cs, cell, n_kv, head, HDW)[d] = __float2half_rn(vv);
         return;
     }
     if (fa) q8 = far_kv.q8;
+    if (q8.k8v5) {
+        // K8V5: K's Q8_0 block and V's Q5_1 block of this 32-value group; the warp is the group (d / 32), the lane the
+        // element. V was turned by the same transform as K and the query above, so the output is rotated back later.
+        const float vr = kv4_hadamard256(vv, xs, d);
+        const int b = d >> 5, lane = d & 31;
+        uint16_t kd;
+        const int8_t kq = kv8_q8_lane(y, kd);
+        kv8_store_q8(kv_head(reinterpret_cast<block_q8_0_kv*>(q8.k), q8.cs, cell, n_kv, head,
+                             (int64_t) (kv8_key_bytes(HDW) / sizeof(block_q8_0_kv))) + b, lane, kd, kq);
+        uint16_t vd, vm;
+        uint32_t qh;
+        const uint8_t byte = kv8_q5_lane(vr, vd, vm, qh);
+        kv8_store_q5(kv_head(reinterpret_cast<block_q5_1_kv*>(q8.v), q8.cs, cell, n_kv, head,
+                             (int64_t) (kv8_value_bytes(HDW) / sizeof(block_q5_1_kv))) + b, lane, vd, vm, qh, byte);
+        return;
+    }
     if (q8.fp4) {
         // NVFP4: per 16 values (16 lanes of a warp) the E4M3 scale amax / 6, each value the nearest E2M1 code against the
         // decoded scale; a lane pair packs its two codes into one byte, the even dim in the low nibble
-        const int64_t row = cell * n_kv + head;
         const uint32_t sk = kv4_group_scale(kv4_amax16(y)), sv = kv4_group_scale(kv4_amax16(vv));
         const uint32_t ck = kv4_group_code(y, kv4_e4m3_value(sk)), cv = kv4_group_code(vv, kv4_e4m3_value(sv));
         const uint32_t nk = __shfl_down_sync(0xffffffffu, ck, 1), nv = __shfl_down_sync(0xffffffffu, cv, 1);
         if ((d & 1) == 0) {
-            reinterpret_cast<uint8_t*>(q8.k)[row * (HDW / 2) + d / 2] = (uint8_t) (ck | (nk << 4));
-            reinterpret_cast<uint8_t*>(q8.v)[row * (HDW / 2) + d / 2] = (uint8_t) (cv | (nv << 4));
+            kv_head(reinterpret_cast<uint8_t*>(q8.k), q8.cs, cell, n_kv, head, HDW / 2)[d / 2] = (uint8_t) (ck | (nk << 4));
+            kv_head(reinterpret_cast<uint8_t*>(q8.v), q8.cs, cell, n_kv, head, HDW / 2)[d / 2] = (uint8_t) (cv | (nv << 4));
         }
         if ((d & 15) == 0) {
-            reinterpret_cast<uint8_t*>(q8.ks)[row * (HDW / 16) + d / 16] = (uint8_t) sk;
-            reinterpret_cast<uint8_t*>(q8.vs)[row * (HDW / 16) + d / 16] = (uint8_t) sv;
+            kv_head(reinterpret_cast<uint8_t*>(q8.ks), q8.cs, cell, n_kv, head, HDW / 16)[d / 16] = (uint8_t) sk;
+            kv_head(reinterpret_cast<uint8_t*>(q8.vs), q8.cs, cell, n_kv, head, HDW / 16)[d / 16] = (uint8_t) sv;
         }
         return;
     }
@@ -586,15 +752,12 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     av = fmaxf(vs8[w0], vs8[w0 + 1]);
     const __half hk = __float2half_rn(ak / 127.0f), hv = __float2half_rn(av / 127.0f);
     const float sk = __half2float(hk), sv = __half2float(hv);
-    const float qk = sk > 0.0f ? rintf(y / sk) : 0.0f;
-    q8.k[at] = (int8_t) fmaxf(-127.0f, fminf(127.0f, qk));
-    if (q8.v) {
-        const float qv = sv > 0.0f ? rintf(vv / sv) : 0.0f;
-        q8.v[at] = (int8_t) fmaxf(-127.0f, fminf(127.0f, qv));
-    }
+    const float qk = sk > 0.0f ? rintf(y / sk) : 0.0f, qv = sv > 0.0f ? rintf(vv / sv) : 0.0f;
+    kv_head(q8.k, q8.cs, cell, n_kv, head, HDW)[d] = (int8_t) fmaxf(-127.0f, fminf(127.0f, qk));
+    kv_head(q8.v, q8.cs, cell, n_kv, head, HDW)[d] = (int8_t) fmaxf(-127.0f, fminf(127.0f, qv));
     if ((d & 63) == 0) {
-        q8.ks[(cell * n_kv + head) * (HDW / 64) + d / 64] = __half_as_ushort(hk);
-        if (q8.vs) q8.vs[(cell * n_kv + head) * (HDW / 64) + d / 64] = __half_as_ushort(hv);
+        kv_head(q8.ks, q8.cs, cell, n_kv, head, HDW / 64)[d / 64] = __half_as_ushort(hk);
+        kv_head(q8.vs, q8.cs, cell, n_kv, head, HDW / 64)[d / 64] = __half_as_ushort(hv);
     }
 }
 
@@ -602,7 +765,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
 // (bitwise window_gemm's pack after mode 0)
 template <int Mode>
 __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base, float* out,
-                                 uint16_t* out16, int64_t T, int64_t H, int group, int block_T) {
+                                 uint16_t* out16, int64_t T, int64_t H, int group, WindowSegs segs) {
     pdl_launch_dependents();
     pdl_wait();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -611,26 +774,39 @@ __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dy
     const int64_t groups = H / group;
     const float* dr = dyn + t * ld_dyn;
     float acc = (base[c] + dr[c / group]) * x[i];
-    if (t > 0 && (block_T <= 0 || (t % block_T) != 0)) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
+    if (t > seg_first(segs, (int) t)) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
     if constexpr (Mode == 0) out[i] = acc;
     else if constexpr (Mode == 1) out[i] += acc;
     else out16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(acc));
 }
 
 // candidate k's score at position p: its log probability plus the selector's dot v (0 without a predecessor)
-__device__ __forceinline__ float candidate_score(const float* row, int k, float v) {
+__device__ __forceinline__ float candidate_score(const float* row, int k, float v, int p, const float* u_scale,
+                                                 const float* c_scale) {
     const int32_t cand = __float_as_int(row[2 + 2 * k]);
-    return cand >= 0 ? row[3 + 2 * k] + v : -INFINITY;
+    const float us = u_scale ? u_scale[p] : 1.0f;
+    const float cs = c_scale ? c_scale[p] : 1.0f;
+    return cand >= 0 ? us * row[3 + 2 * k] + cs * v : -INFINITY;
+}
+
+// token id's selector row: its shortlisted row, else the whole table's (SelectorRows)
+__device__ __forceinline__ const uint16_t* selector_row(const uint16_t* rows, const uint16_t* all, const int32_t* col_of,
+                                                        int32_t id, int rank) {
+    if (col_of == nullptr) return rows + (size_t) id * rank;
+    const int32_t c = __ldg(col_of + id);
+    return c >= 0 ? rows + (size_t) c * rank : all + (size_t) id * rank;
 }
 
 // the selector's dot of candidate `cand` after `prev` at position p, on one warp: lane L adds its ranks L, L + 32, ..
 // in order (ph = pred * h rounded, then one FMA), then the warp's xor tree
 __device__ __forceinline__ float candidate_dot(const float* h, const uint16_t* pred, const uint16_t* succ, int rank,
-                                               int32_t prev, int32_t cand, int p, int lane) {
+                                               int32_t prev, int32_t cand, int p, int lane, const SelectorRows& sel) {
+    const uint16_t* pr = selector_row(pred, sel.pred_all, sel.col_of, prev, rank);
+    const uint16_t* sr = selector_row(succ, sel.succ_all, sel.col_of, cand, rank);
     float v = 0.0f;
     for (int i = lane; i < rank; i += 32) {
-        const float ph = __fmul_rn(__uint_as_float((uint32_t) pred[(size_t) prev * rank + i] << 16), h[(size_t) p * rank + i]);
-        v = __fmaf_rn(ph, __uint_as_float((uint32_t) succ[(size_t) cand * rank + i] << 16), v);
+        const float ph = __fmul_rn(__uint_as_float((uint32_t) pr[i] << 16), h[(size_t) p * rank + i]);
+        v = __fmaf_rn(ph, __uint_as_float((uint32_t) sr[i] << 16), v);
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -701,10 +877,19 @@ __device__ int candidate_pick(const float* row, const float* score, int top, int
 __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
                                       const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
                                       const int32_t* __restrict__ anchor, int n, int32_t* __restrict__ ids,
-                                      float* __restrict__ conf, CandidateDraw draw) {
+                                      float* __restrict__ conf, CandidateDraw draw,
+                                      const float* __restrict__ u_scale, const float* __restrict__ c_scale,
+                                      int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot,
+                                      SelectorRows sel, const CandidateDraw* __restrict__ draws = nullptr) {
     __shared__ float score[64];
     __shared__ int32_t prev_s;
     const int r = threadIdx.x, lane = r & 31, warp = r >> 5, warps = blockDim.x >> 5;
+    if (draws != nullptr) draw = draws[blockIdx.x];
+    lp_rows += (size_t) blockIdx.x * lp_slot;   // a launch of several slots: this block's
+    h += (size_t) blockIdx.x * h_slot;
+    anchor += (size_t) blockIdx.x * anchor_slot;
+    ids += (size_t) blockIdx.x * out_slot;
+    conf += (size_t) blockIdx.x * out_slot;
     if (r == 0) prev_s = *anchor;
     __syncthreads();
     for (int p = 0; p < n; ++p) {
@@ -712,8 +897,8 @@ __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int str
         const int32_t prev = prev_s;
         for (int k = warp; k < top; k += warps) {
             const int32_t cand = __float_as_int(row[2 + 2 * k]);
-            const float v = cand >= 0 && prev >= 0 ? candidate_dot(h, pred, succ, rank, prev, cand, p, lane) : 0.0f;
-            if (lane == 0) score[k] = candidate_score(row, k, v);
+            const float v = cand >= 0 && prev >= 0 ? candidate_dot(h, pred, succ, rank, prev, cand, p, lane, sel) : 0.0f;
+            if (lane == 0) score[k] = candidate_score(row, k, v, p, u_scale, c_scale);
         }
         __syncthreads();
         if (r == 0) {
@@ -729,7 +914,8 @@ __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int str
 // is missing).  The walk then only reads them.
 __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
                                        const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
-                                       const int32_t* __restrict__ anchor, float* __restrict__ pairs) {
+                                       const int32_t* __restrict__ anchor, float* __restrict__ pairs, SelectorRows sel) {
+    pdl_wait();
     const int kp = blockIdx.x, p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
     if (p == 0 && kp > 0) return;
     const int32_t prev = p == 0 ? *anchor : __float_as_int(lp_rows[(size_t) (p - 1) * stride + 2 + 2 * kp]);
@@ -739,7 +925,7 @@ __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int st
     for (int k = warp; k < top; k += warps) {
         const int32_t cand = __float_as_int(row[2 + 2 * k]);
         if (cand < 0) continue;
-        const float v = candidate_dot(h, pred, succ, rank, prev, cand, p, lane);
+        const float v = candidate_dot(h, pred, succ, rank, prev, cand, p, lane, sel);
         if (lane == 0) out[k] = v;
     }
 }
@@ -748,7 +934,9 @@ __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int st
 // lane 0's pick
 __global__ void candidate_walk_kernel(const float* __restrict__ lp_rows, int stride, int top,
                                       const int32_t* __restrict__ anchor, int n, const float* __restrict__ pairs,
-                                      int32_t* __restrict__ ids, float* __restrict__ conf, CandidateDraw draw) {
+                                      int32_t* __restrict__ ids, float* __restrict__ conf, CandidateDraw draw,
+                                      const float* __restrict__ u_scale, const float* __restrict__ c_scale) {
+    pdl_wait();
     __shared__ float score[64];
     __shared__ int32_t prev_s;
     __shared__ int prev_k;
@@ -761,7 +949,7 @@ __global__ void candidate_walk_kernel(const float* __restrict__ lp_rows, int str
         const bool has_prev = prev_s >= 0;
         for (int k = lane; k < top; k += 32) {
             const int32_t cand = __float_as_int(row[2 + 2 * k]);
-            score[k] = candidate_score(row, k, cand >= 0 && has_prev ? pr[k] : 0.0f);
+            score[k] = candidate_score(row, k, cand >= 0 && has_prev ? pr[k] : 0.0f, p, u_scale, c_scale);
         }
         __syncwarp();
         if (lane == 0) {
@@ -917,6 +1105,14 @@ void swiglu_bf16(const float* g, const float* u, void* h, int64_t rows, int64_t 
     check("swiglu_bf16");
 }
 
+void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64_t rows, int64_t width, int64_t ld_gu,
+                    void* stream) {
+    if (rows <= 0) return;
+    launch_pdl(swiglu_clamped_kernel, blocks_for(rows * width), dim3(256), 0, (cudaStream_t) stream, g, u, limit, h, rows,
+               width, ld_gu);
+    check("swiglu_clamped");
+}
+
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles) {
     if (T <= 0) return;
     if (K % 8 != 0) { basalt::log::error("basalt", "bf16_rows_dot: K %lld", (long long) K); std::exit(1); }
@@ -956,34 +1152,48 @@ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
 #if BASALT_CUDA_CC >= 90
-    if (HV != GP_HV || K % (32 * GP_AHEAD * GP_S) != 0) {
+    if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
-    gdn_gating_proj_kernel<float><<<dim3((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S), 128, 0, (cudaStream_t) stream>>>(
-        x, w_ab, dt, ssm_a, gate, beta, T, K);
+    const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
+    if (HV == 32) gdn_gating_proj_kernel<float, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
+    else gdn_gating_proj_kernel<float, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
     check("gdn_gating_proj");
 #else
-    (void) x; (void) w_ab; (void) dt; (void) ssm_a; (void) gate; (void) beta; (void) HV; (void) K; (void) stream;
-    basalt::log::error("basalt", "gdn_gating_proj requires sm_90+ thread-block clusters");
-    std::abort();
+    if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD) != 0) {
+        basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT));
+    if (HV == 32) gdn_gating_proj_ada_kernel<float, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
+    else gdn_gating_proj_ada_kernel<float, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
+    check("gdn_gating_proj");
 #endif
 }
 void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
 #if BASALT_CUDA_CC >= 90
-    if (HV != GP_HV || K % (32 * GP_AHEAD * GP_S) != 0) {
+    if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
-    gdn_gating_proj_kernel<__nv_bfloat16><<<dim3((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S), 128, 0, (cudaStream_t) stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x), w_ab, dt, ssm_a, gate, beta, T, K);
+    const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
+    const auto* xb = reinterpret_cast<const __nv_bfloat16*>(x);
+    if (HV == 32) gdn_gating_proj_kernel<__nv_bfloat16, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
+    else gdn_gating_proj_kernel<__nv_bfloat16, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
     check("gdn_gating_proj");
 #else
-    (void) x; (void) w_ab; (void) dt; (void) ssm_a; (void) gate; (void) beta; (void) HV; (void) K; (void) stream;
-    basalt::log::error("basalt", "gdn_gating_proj requires sm_90+ thread-block clusters");
-    std::abort();
+    if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD) != 0) {
+        basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT));
+    const auto* xb = reinterpret_cast<const __nv_bfloat16*>(x);
+    if (HV == 32) gdn_gating_proj_ada_kernel<__nv_bfloat16, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
+    else gdn_gating_proj_ada_kernel<__nv_bfloat16, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
+    check("gdn_gating_proj");
 #endif
 }
 
@@ -1026,11 +1236,51 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
     const RopeSpec r = rope_tables(rope);
     if (hd == 256)
         launch_pdl(attn_qk_prepare_kernel<256>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
-                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv);
+                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv,
+                   NoPrepSegs{});
     else
         launch_pdl(attn_qk_prepare_kernel<128>, grid, dim3(128), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
-                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv);
+                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv,
+                   NoPrepSegs{});
     check("attn_qk_prepare");
+}
+
+void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
+                              float eps, const RopeSpec& rope, const int32_t* pos, int rows, int n_head, int n_kv,
+                              float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream) {
+    if (rows <= 0 || !meta || !kv || kv_stride < 1 || rope.rot <= 0 || rope.rot > 256 || rope.rot % 2) {
+        basalt::log::error("basalt", "attn_qk_prepare_segs_dev: invalid arguments");
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) rows, (unsigned) (n_head + n_kv));
+    const RopeSpec r = rope_tables(rope);
+    const DevPrepSegs segs{meta, kv, kv_stride};
+    launch_pdl(attn_qk_prepare_kernel<256, float, float, DevPrepSegs>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v,
+               q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, 512,
+               (int64_t) 0, (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
+    check("attn_qk_prepare_segs_dev");
+}
+
+void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
+                          float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
+                          const PrepSegs& segs, void* stream, int hd, bool gated, int64_t cap) {
+    if (segs.n < 1 || segs.n > kWindowSegsMax || segs.row0[segs.n] <= 0 || rope.rot <= 0 || rope.rot > hd || rope.rot % 2 ||
+        (hd != 128 && hd != 256)) {
+        basalt::log::error("basalt", "attn_qk_prepare_segs: invalid arguments");
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) segs.row0[segs.n], (unsigned) (n_head + n_kv));
+    const RopeSpec r = rope_tables(rope);
+    const int qs = gated ? 2 * hd : hd;
+    if (hd == 256)
+        launch_pdl(attn_qk_prepare_kernel<256, float, float, PrepSegs>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, qs, cap,
+                   (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
+    else
+        launch_pdl(attn_qk_prepare_kernel<128, float, float, PrepSegs>, grid, dim3(128), 0, (cudaStream_t) stream, q_full, k, v,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, qs, cap,
+                   (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
+    check("attn_qk_prepare_segs");
 }
 
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
@@ -1048,37 +1298,37 @@ void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint1
     const __nv_bfloat16* vv = reinterpret_cast<const __nv_bfloat16*>(v);
     launch_pdl(attn_qk_prepare_kernel<256, __nv_bfloat16, __nv_bfloat16>, grid, dim3(256), 0, (cudaStream_t) stream, qf, kk, vv,
                q_norm, k_norm, eps, r, pos, n_head, n_kv, reinterpret_cast<__nv_bfloat16*>(q_out), (__half*) k_cache, (__half*) v_cache, cell0, 512, (int64_t) 0,
-               (const int32_t*) nullptr, q8, far_kv);
+               (const int32_t*) nullptr, q8, far_kv, NoPrepSegs{});
     check("attn_qk_prepare_bf16");
 }
 
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
-               int group, void* stream, int block_T) {
+               int group, void* stream, const WindowSegs* segs) {
     if (T <= 0) return;
     launch_pdl(dyn_conv2_kernel<0>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out,
-               (uint16_t*) nullptr, T, H, group, block_T);
+               (uint16_t*) nullptr, T, H, group, segs ? *segs : WindowSegs{});
     check("dyn_conv2");
 }
 
 void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
-                   int group, void* stream, int block_T) {
+                   int group, void* stream, const WindowSegs* segs) {
     if (T <= 0) return;
     launch_pdl(dyn_conv2_kernel<1>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out,
-               (uint16_t*) nullptr, T, H, group, block_T);
+               (uint16_t*) nullptr, T, H, group, segs ? *segs : WindowSegs{});
     check("dyn_conv2_add");
 }
 
 void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, void* out, int64_t T, int64_t H,
-                    int group, void* stream, int block_T) {
+                    int group, void* stream, const WindowSegs* segs) {
     if (T <= 0) return;
     launch_pdl(dyn_conv2_kernel<2>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base,
-               (float*) nullptr, (uint16_t*) out, T, H, group, block_T);
+               (float*) nullptr, (uint16_t*) out, T, H, group, segs ? *segs : WindowSegs{});
     check("dyn_conv2_bf16");
 }
 
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
-                    void* stream, float* pairs) {
+                    void* stream, const float* u_scale, const float* c_scale, float* pairs, const SelectorRows& sel) {
     if (n <= 0) return;
     if (top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_path: %d candidates of rank %d", top, rank);
@@ -1086,16 +1336,435 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
     }
     const cudaStream_t st = (cudaStream_t) stream;
     if (pairs != nullptr && n <= 65535) {   // the positions are the pair launch's grid height
-        candidate_pairs_kernel<<<dim3((unsigned) top, (unsigned) n), (unsigned) (std::min(top, 32) * 32), 0, st>>>(
-            lp_rows, stride, top, h, pred, succ, rank, anchor, pairs);
-        candidate_walk_kernel<<<1, 32, 0, st>>>(lp_rows, stride, top, anchor, n, pairs, ids, conf, draw);
+        launch_pdl(candidate_pairs_kernel, dim3((unsigned) top, (unsigned) n), dim3((unsigned) (std::min(top, 32) * 32)), 0, st,
+                   lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel);
+        launch_pdl(candidate_walk_kernel, dim3(1), dim3(32), 0, st, lp_rows, stride, top, anchor, n, (const float*) pairs, ids,
+                   conf, draw, u_scale, c_scale);
     } else {
-        candidate_path_kernel<<<1, rank, 0, st>>>(lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, draw);
+        candidate_path_kernel<<<1, rank, 0, st>>>(lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, draw,
+                                                  u_scale, c_scale, 0, 0, 0, 0, sel);
     }
     check("candidate_path");
 }
 
 size_t candidate_path_pair_floats(int n, int top) { return (size_t) n * top * top; }
+
+void candidate_path_slots(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
+                          const uint16_t* succ, int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, int nslots,
+                          int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream,
+                          const SelectorRows& sel, const CandidateDraw* draws) {
+    if (n <= 0 || nslots <= 0) return;
+    if (top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
+        basalt::log::error("basalt", "candidate_path_slots: %d candidates of rank %d", top, rank);
+        std::exit(1);
+    }
+    candidate_path_kernel<<<nslots, rank, 0, (cudaStream_t) stream>>>(
+        lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, CandidateDraw{}, nullptr, nullptr, lp_slot, h_slot,
+        anchor_slot, out_slot, sel, draws);
+    check("candidate_path_slots");
+}
+
+__global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
+                                      const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
+                                      const int32_t* __restrict__ anchor, int max_depth, int n_nodes,
+                                      DraftTree* __restrict__ out, const float* __restrict__ u_scale,
+                                      const float* __restrict__ c_scale) {
+    extern __shared__ float ph[];   // [rank]
+    __shared__ float edge_s[64];
+    __shared__ float best_score[32];
+    __shared__ int best_index[32];
+    __shared__ float pool_score[32 * 64];
+    __shared__ int32_t pool_tok[32 * 64];
+    __shared__ uint8_t pool_active[32 * 64];
+    __shared__ float node_score[32];
+    __shared__ float node_edge_p[32];
+    __shared__ int32_t node_tok[32];
+    __shared__ int32_t node_par[32];
+    __shared__ int32_t node_dep[32];
+    __shared__ int32_t expand_tok;
+    __shared__ int32_t expand_dep;
+    __shared__ float expand_base;
+
+    const int r = threadIdx.x, lane = r & 31, warp = r >> 5, warps = blockDim.x >> 5;
+    for (int i = r; i < n_nodes * top; i += blockDim.x) pool_active[i] = 0;
+    if (r == 0) {
+        node_tok[0] = *anchor;
+        node_par[0] = -1;
+        node_dep[0] = 0;
+        node_score[0] = 0.0f;
+        node_edge_p[0] = 1.0f;
+        expand_tok = node_tok[0];
+        expand_dep = 0;
+        expand_base = 0.0f;
+    }
+    __syncthreads();
+
+    auto expand_node = [&](int node_idx) {
+        const int p = expand_dep;
+        const int32_t prev = expand_tok;
+        const float* row = lp_rows + (size_t) p * stride;
+        ph[r] = prev >= 0 ? __uint_as_float((uint32_t) pred[(size_t) prev * rank + r] << 16) * h[(size_t) p * rank + r] : 0.0f;
+        __syncthreads();
+        for (int k = warp; k < top; k += warps) {
+            const int32_t cand = __float_as_int(row[2 + 2 * k]);
+            float v = 0.0f;
+            if (cand >= 0) {
+                for (int i = lane; i < rank; i += 32)
+                    v += ph[i] * __uint_as_float((uint32_t) succ[(size_t) cand * rank + i] << 16);
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) {
+                const float us = u_scale ? u_scale[p] : 1.0f;
+                const float cs = c_scale ? c_scale[p] : 1.0f;
+                edge_s[k] = cand >= 0 ? us * row[3 + 2 * k] + cs * v : -INFINITY;
+            }
+        }
+        __syncthreads();
+        if (r == 0) {
+            float m = -INFINITY;
+            for (int k = 0; k < top; ++k)
+                if (!isnan(edge_s[k]) && edge_s[k] > m) m = edge_s[k];
+            float z = 0.0f;
+            if (isfinite(m)) {
+                for (int k = 0; k < top; ++k)
+                    if (isfinite(edge_s[k])) z += expf(edge_s[k] - m);
+            }
+            const float lse = (isfinite(m) && z > 0.0f) ? m + logf(z) : 0.0f;
+            const int base_idx = node_idx * top;
+            for (int k = 0; k < top; ++k) {
+                const int32_t cand = __float_as_int(row[2 + 2 * k]);
+                if (cand >= 0 && isfinite(edge_s[k])) {
+                    pool_score[base_idx + k] = expand_base + (edge_s[k] - lse);
+                    pool_tok[base_idx + k] = cand;
+                    pool_active[base_idx + k] = 1;
+                } else {
+                    pool_active[base_idx + k] = 0;
+                }
+            }
+        }
+        __syncthreads();
+    };
+
+    if (max_depth > 0 && n_nodes > 1) expand_node(0);
+
+    for (int node = 1; node < n_nodes; ++node) {
+        float score = -INFINITY;
+        int index = -1;
+        for (int idx = r; idx < node * top; idx += blockDim.x) {
+            if (pool_active[idx] && pool_score[idx] > score) {
+                score = pool_score[idx];
+                index = idx;
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other_score = __shfl_xor_sync(0xffffffffu, score, offset);
+            const int other_index = __shfl_xor_sync(0xffffffffu, index, offset);
+            if (other_index >= 0 && (other_score > score || (other_score == score && (index < 0 || other_index < index)))) {
+                score = other_score;
+                index = other_index;
+            }
+        }
+        if (lane == 0) {
+            best_score[warp] = score;
+            best_index[warp] = index;
+        }
+        __syncthreads();
+        if (r == 0) {
+            int best_idx = -1;
+            float best_s = -INFINITY;
+            for (int w = 0; w < warps; ++w) {
+                const int idx = best_index[w];
+                if (idx >= 0 && (best_score[w] > best_s || (best_score[w] == best_s && (best_idx < 0 || idx < best_idx)))) {
+                    best_s = best_score[w];
+                    best_idx = idx;
+                }
+            }
+            if (best_idx >= 0) {
+                pool_active[best_idx] = 0;
+                const int par = best_idx / top;
+                node_tok[node] = pool_tok[best_idx];
+                node_par[node] = par;
+                node_dep[node] = node_dep[par] + 1;
+                node_score[node] = best_s;
+                node_edge_p[node] = expf(best_s - node_score[par]);
+            } else {
+                node_tok[node] = 0;
+                node_par[node] = 0;
+                node_dep[node] = 1;
+                node_score[node] = -INFINITY;
+                node_edge_p[node] = 0.0f;
+            }
+            expand_tok = node_tok[node];
+            expand_dep = node_dep[node];
+            expand_base = node_score[node];
+        }
+        __syncthreads();
+        if (node + 1 < n_nodes && expand_dep < max_depth) expand_node(node);
+    }
+
+    if (r == 0) {
+        out->n_nodes = n_nodes;
+        uint32_t m[32];
+        for (int i = 0; i < n_nodes; ++i) {
+            out->tokens[i] = node_tok[i];
+            out->parent[i] = node_par[i];
+            out->depth[i] = node_dep[i];
+            out->edge_p[i] = node_edge_p[i];
+            m[i] = (i == 0) ? 1u : (m[node_par[i]] | (1u << i));
+            out->mask[i] = m[i];
+        }
+    }
+}
+
+void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
+                    int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
+                    const float* u_scale, const float* c_scale) {
+    if (n_nodes <= 0 || n_nodes > 32 || top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
+        basalt::log::error("basalt", "candidate_tree: invalid n_nodes=%d top=%d rank=%d", n_nodes, top, rank);
+        std::exit(1);
+    }
+    candidate_tree_kernel<<<1, rank, (size_t) rank * sizeof(float), (cudaStream_t) stream>>>(
+        lp_rows, stride, top, h, pred, succ, rank, anchor, max_depth, n_nodes, out, u_scale, c_scale);
+    check("candidate_tree");
+}
+
+__global__ void compact_tree_rec_kernel(float* __restrict__ dacc, int H, float* __restrict__ rec_h,
+                                        float* __restrict__ rec_qkv, float* __restrict__ rec_gate,
+                                        float* __restrict__ rec_beta, int n_gdn, int batch_stride, int C, int HV,
+                                        TreePath path) {
+    const int bi = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    if (bi < n_gdn) {
+        const size_t bc = (size_t) bi * batch_stride * C;
+        const size_t bv = (size_t) bi * batch_stride * HV;
+        for (int k = 1; k < path.len; ++k) {
+            const int src = path.idx[k];
+            if (src != k) {
+                for (int i = tid; i < C; i += blockDim.x) {
+                    rec_h[bc + (size_t) k * C + i] = rec_h[bc + (size_t) src * C + i];
+                    rec_qkv[bc + (size_t) k * C + i] = rec_qkv[bc + (size_t) src * C + i];
+                }
+                for (int i = tid; i < HV; i += blockDim.x) {
+                    rec_gate[bv + (size_t) k * HV + i] = rec_gate[bv + (size_t) src * HV + i];
+                    rec_beta[bv + (size_t) k * HV + i] = rec_beta[bv + (size_t) src * HV + i];
+                }
+            }
+            __syncthreads();
+        }
+    } else if (dacc != nullptr) {
+        for (int k = 1; k < path.len; ++k) {
+            const int src = path.idx[k];
+            if (src != k) {
+                for (int i = tid; i < H; i += blockDim.x)
+                    dacc[(size_t) k * H + i] = dacc[(size_t) src * H + i];
+            }
+            __syncthreads();
+        }
+    }
+}
+
+void compact_tree_rec(float* dacc, int H, float* rec_h, float* rec_qkv, float* rec_gate, float* rec_beta, int n_gdn,
+                      int batch_stride, int C, int HV, TreePath path, void* stream) {
+    if (path.len <= 1) return;
+    compact_tree_rec_kernel<<<(unsigned) (n_gdn + 1), 256, 0, (cudaStream_t) stream>>>(
+        dacc, H, rec_h, rec_qkv, rec_gate, rec_beta, n_gdn, batch_stride, C, HV, path);
+    check("compact_tree_rec");
+}
+
+__global__ void compact_tree_kv_kernel(KvCompactPlan plan, int64_t pos0, TreePath path) {
+    const int bi = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    uint8_t* base = plan.ptr[bi];
+    const size_t st = plan.stride[bi];
+    const uint32_t nb = plan.bytes[bi];
+    const bool aligned4 = (((uintptr_t) base | st | nb) & 3u) == 0;
+    for (int k = 1; k < path.len; ++k) {
+        const int src = path.idx[k];
+        if (src != k) {
+            uint8_t* dst_p = base + (size_t) (pos0 + k) * st;
+            const uint8_t* src_p = base + (size_t) (pos0 + src) * st;
+            if (aligned4) {
+                uint32_t* d4 = reinterpret_cast<uint32_t*>(dst_p);
+                const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src_p);
+                const uint32_t n4 = nb >> 2;
+                for (uint32_t i = (uint32_t) tid; i < n4; i += (uint32_t) blockDim.x) d4[i] = s4[i];
+            } else {
+                for (uint32_t i = (uint32_t) tid; i < nb; i += (uint32_t) blockDim.x) dst_p[i] = src_p[i];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+void compact_tree_kv(const KvCompactPlan& plan, int64_t pos0, TreePath path, void* stream) {
+    if (path.len <= 1 || plan.n_planes <= 0) return;
+    compact_tree_kv_kernel<<<(unsigned) plan.n_planes, 256, 0, (cudaStream_t) stream>>>(plan, pos0, path);
+    check("compact_tree_kv");
+}
+
+__global__ void tree_verify_sample_kernel(const float* __restrict__ logits, int n_vocab, int T,
+                                          const DraftTree* __restrict__ tree, const int32_t* __restrict__ fallback_picks,
+                                          float temperature, uint64_t seed, uint64_t counter,
+                                          TreeVerifyOut* __restrict__ out) {
+    __shared__ float s_red[8];
+    __shared__ int32_t s_children[32];
+    __shared__ int32_t s_child_tok[32];
+    __shared__ float s_child_q[32];
+    __shared__ int32_t s_n_children;
+    __shared__ int32_t s_cur;
+    __shared__ int32_t s_acc_child;
+    __shared__ int32_t s_done;
+    __shared__ float s_max_l;
+    __shared__ float s_inv_z;
+    __shared__ float s_res_mass;
+    __shared__ float s_thr;
+    __shared__ int32_t s_bonus;
+    __shared__ float s_thread_sum[256];
+
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const float inv_t = 1.0f / temperature;
+    if (tid == 0) {
+        s_cur = 0;
+        s_done = 0;
+        out->len = 0;
+    }
+    __syncthreads();
+
+    for (int step = 0; step < T; ++step) {
+        if (s_done) break;
+        const int cur = s_cur;
+        if (tid == 0) {
+            out->path[step] = cur;
+            int nc = 0;
+            for (int c = cur + 1; c < T; ++c) {
+                if (tree->parent[c] == cur) {
+                    s_children[nc] = c;
+                    s_child_tok[nc] = tree->tokens[c];
+                    s_child_q[nc] = tree->edge_p[c];
+                    ++nc;
+                }
+            }
+            s_n_children = nc;
+            if (nc == 0) {
+                out->tokens[step] = fallback_picks[cur];
+                out->len = step + 1;
+                s_done = 1;
+            }
+        }
+        __syncthreads();
+        if (s_done) break;
+
+        const float* row = logits + (size_t) cur * (size_t) n_vocab;
+        float mx = -INFINITY;
+        for (int i = tid; i < n_vocab; i += 256) mx = fmaxf(mx, row[i]);
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        if (lane == 0) s_red[warp] = mx;
+        __syncthreads();
+        if (tid == 0) {
+            float m = -INFINITY;
+            for (int w = 0; w < 8; ++w) m = fmaxf(m, s_red[w]);
+            s_max_l = m;
+        }
+        __syncthreads();
+
+        const float max_l = s_max_l;
+        float z = 0.0f;
+        for (int i = tid; i < n_vocab; i += 256) z += expf((row[i] - max_l) * inv_t);
+        for (int o = 16; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffffffu, z, o);
+        if (lane == 0) s_red[warp] = z;
+        __syncthreads();
+        if (tid == 0) {
+            float tot = 0.0f;
+            for (int w = 0; w < 8; ++w) tot += s_red[w];
+            s_inv_z = tot > 0.0f ? 1.0f / tot : 0.0f;
+            const int nc = s_n_children;
+            const uint64_t ctr = counter + (uint64_t) tree->depth[cur];
+            int acc = -1;
+            for (int j = 0; j < nc; ++j) {
+                const int32_t tok = s_child_tok[j];
+                const float p_c = expf((row[tok] - max_l) * inv_t) * s_inv_z;
+                const float q_c = s_child_q[j];
+                const float u = philox_uniform(seed, ctr, kPhiloxKeep + (uint32_t) j);
+                if (q_c > 0.0f && (p_c >= q_c || u * q_c < p_c)) {
+                    acc = s_children[j];
+                    break;
+                }
+            }
+            s_acc_child = acc;
+            if (acc >= 0) {
+                out->tokens[step] = tree->tokens[acc];
+                out->len = step + 1;
+                s_cur = acc;
+            }
+        }
+        __syncthreads();
+        if (s_acc_child >= 0) continue;
+
+        // No child accepted: draw bonus token from residual max(p(i) - q_children(i), 0)
+        const int nc = s_n_children;
+        const float inv_z = s_inv_z;
+        auto q_of = [&](int i) {
+            float q = 0.0f;
+            for (int j = 0; j < nc; ++j)
+                if (s_child_tok[j] == i) q += s_child_q[j];
+            return q;
+        };
+        float my_mass = 0.0f;
+        for (int i = tid; i < n_vocab; i += 256) {
+            const float p = expf((row[i] - max_l) * inv_t) * inv_z;
+            my_mass += fmaxf(p - q_of(i), 0.0f);
+        }
+        s_thread_sum[tid] = my_mass;
+        __syncthreads();
+        if (tid == 0) {
+            float tot = 0.0f;
+            for (int t = 0; t < 256; ++t) tot += s_thread_sum[t];
+            s_res_mass = tot;
+            const uint64_t ctr = counter + (uint64_t) tree->depth[cur];
+            s_thr = philox_uniform(seed, ctr) * tot;
+            s_bonus = fallback_picks[cur];
+        }
+        __syncthreads();
+        if (s_res_mass > 0.0f) {
+            if (tid == 0) {
+                float prefix = 0.0f;
+                int chosen_t = 255;
+                for (int t = 0; t < 256; ++t) {
+                    if (prefix + s_thread_sum[t] >= s_thr) { chosen_t = t; break; }
+                    prefix += s_thread_sum[t];
+                }
+                float rem = s_thr - prefix;
+                for (int i = chosen_t; i < n_vocab; i += 256) {
+                    const float p = expf((row[i] - max_l) * inv_t) * inv_z;
+                    const float r = fmaxf(p - q_of(i), 0.0f);
+                    if (r > 0.0f) {
+                        s_bonus = i;
+                        if (rem <= r) break;
+                        rem -= r;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            out->tokens[step] = s_bonus;
+            out->len = step + 1;
+            s_done = 1;
+        }
+        __syncthreads();
+    }
+}
+
+void tree_verify_sample(const float* logits, int n_vocab, int T, const DraftTree* tree, const int32_t* fallback_picks,
+                        float temperature, uint64_t seed, uint64_t counter, TreeVerifyOut* out, void* stream) {
+    if (T <= 0 || T > 32) return;
+    tree_verify_sample_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+        logits, n_vocab, T, tree, fallback_picks, temperature, seed, counter, out);
+    check("tree_verify_sample");
+}
 
 void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream) {
     const int64_t n = T * n_head * HD;
@@ -1157,6 +1826,25 @@ void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_
         attn, reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, nullptr, nullptr,
         reinterpret_cast<__nv_bfloat16*>(out), rowmax);
     check("attn_gate_bf16");
+}
+
+// ---- q8_1 activations back to fp32 ------------------------------------------------------------------------------
+// A projection that multiplies fp32 activations by BF16 rows needs the values the q8_1 paths multiply, not the mix's
+// own fp32 output: dequantizing the blocks keeps a BF16-weight path comparable with a Q8_0 one bit for bit, at the
+// cost of one pass over the rows.
+__global__ void dequant_q8_1_rows_kernel(const block_q8_1* __restrict__ xq, float* __restrict__ out, long long n) {
+    const long long i = (long long) blockIdx.x * (long long) blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const block_q8_1* b = xq + (i >> 5);
+    out[i] = __half2float(b->data.d) * (float) b->qs[i & 31];
+}
+
+void dequant_q8_1_rows(const void* xq, float* out, int64_t n, void* stream) {
+    if (xq == nullptr || out == nullptr || n <= 0) return;
+    const unsigned blocks = (unsigned) ((n + 255) / 256);
+    dequant_q8_1_rows_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const block_q8_1*>(xq), out, (long long) n);
+    check("dequant_q8_1_rows");
 }
 
 }  // namespace basalt::kernels

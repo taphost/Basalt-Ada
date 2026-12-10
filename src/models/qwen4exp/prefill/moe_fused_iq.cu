@@ -35,7 +35,6 @@
 //     item's first weights into L2 while the current one runs.
 // Same math as above, rounded in another order: the products agree to the last bits, H's int8 codes almost always.
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1090,8 +1089,6 @@ int pick_ww(int64_t n, int n_expert) {
 }  // namespace
 
 bool native_supported(int gu_type, int d_type, int up_type) {
-    const auto& g = basalt::core::active_geometry();
-    if (g.n_embd != 2560 || g.n_ff != 640) return false;
     if (up_type >= 0 && up_type != gu_type)
         return requested() && mix_covered(gu_type, up_type) && d_covered(d_type) && dev_info().mix_ok;
     return requested() && gu_covered(gu_type) && d_covered(d_type) && dev_info().ok;

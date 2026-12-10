@@ -12,6 +12,10 @@
 
 namespace basalt::kernels {
 
+namespace cpu {
+struct NativeFmt;
+}
+
 /// ggml type ids handled here.
 bool iq_supported(int ggml_type) noexcept;
 /// The token-embedding types iq_embed_rows and iq_dequant_f32 read: the i-quants above and BF16 (30).
@@ -74,16 +78,24 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
 /// whose up type differs (`up_type`, -1: the same) is covered only for the mixes the kernels are built for.
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1) noexcept;
 
-/// A blob's stride on the card: `blob` bytes rounded up to whole blocks of its `type` (and `d_type` when distinct) and
-/// 16 bytes, so MMQ (`expert_bytes / ggml_type_size(t)`) and native kernels read every expert's blocks in place.
-uint64_t native_expert_stride(int type, uint64_t blob, int d_type = -1);
+/// A blob's stride on the card: `blob` bytes rounded up to whole blocks of its `type` (Q8_0, NVFP4, MXFP8) and 16 bytes,
+/// so a kernel reads each expert's blocks in place.
+uint64_t native_expert_stride(int type, uint64_t blob);
 
 /// Bytes of scratch `native_expert_grouped` needs for `cap_entries` entries.
 size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff);
+/// The same for a layer's layout (the EXL3 types need more than the q8_1 formats).
+size_t native_expert_scratch_bytes(const NativeExpertLayout& L, int64_t cap_entries);
+/// Bytes of one token's activation as `native_expert_grouped` reads it for this layer: q8_1 blocks, or the token's
+/// floats for the EXL3 types (`f.gu_act == cpu::kNativeActF32`), which transform them per expert.
+size_t native_expert_act_bytes(const cpu::NativeFmt& f);
+/// `rows` tokens' activations (n_embd floats each) in that form: quantize_q8_1_rows, or a copy of the floats.
+void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t rows, void* y, void* stream);
 
 /// Grouped experts in the native format: group g's blob at device address grp_ptr[g]; its entries
 /// [grp_start[g], grp_start[g+1]) read token ent_tok[e]'s q8_1 activation (n_embd/32 blocks per token in x_q8_1)
-/// and write row ent_dst[e] of `out` (n_embd floats).  Counts are read on the device.
+/// and write row ent_dst[e] of `out` (n_embd floats).  Counts are read on the device.  For the EXL3 types
+/// (exl3_kernels.hpp) x_q8_1 is the tokens' float rows instead (native_expert_act_rows writes either).
 /// `grid_groups` (1 .. cap_groups; 0 = cap_groups) groups run side by side, a block row each striding over the rest:
 /// a call that usually has few groups or none (the verify window's PCIe share) launches less for the ones it does
 /// not have.  The results do not depend on it.

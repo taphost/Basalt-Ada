@@ -83,37 +83,6 @@ constexpr int kChunkRows = 8192;
 
 size_t up(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
 
-float f16_to_f32_host(uint16_t h) {
-    const uint32_t s = (uint32_t) (h & 0x8000u) << 16;
-    const uint32_t e = (h >> 10) & 0x1fu;
-    const uint32_t m = h & 0x3ffu;
-    uint32_t bits = 0;
-    if (e == 0) {
-        if (m == 0) bits = s;
-        else {
-            uint32_t mant = m;
-            int shift = 113;
-            while ((mant & 0x400u) == 0) { mant <<= 1; --shift; }
-            bits = s | ((uint32_t) shift << 23) | ((mant & 0x3ffu) << 13);
-        }
-    } else if (e == 31) {
-        bits = s | 0x7f800000u | (m << 13);
-    } else {
-        bits = s | ((e + 112u) << 23) | (m << 13);
-    }
-    float f = 0.f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
-
-uint16_t f32_to_bf16_host(float f) {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, 4);
-    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 64u);
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t) (u >> 16);
-}
-
 }  // namespace
 
 struct CudaEncoder::Impl {
@@ -132,8 +101,6 @@ struct CudaEncoder::Impl {
     // A SigLIP2-derived tower (projector hy_v4_flash): one patch tap, an edge x edge position table resampled per grid, no rotation,
     // an RMS norm then a 2x2 merge product with an erf GELU, and a newline row after each merged row
     bool hy4 = false;
-    bool ling3 = false;
-    int merge_mid = 0;
     int edge = 48;
     // The class-token tower (a file with v.class_embd): 20-pixel patches of a picture on whole cells of patch x merge pixels (the
     // encoder pads and normalises it), a class token in front, a pre-norm, 2D rotary positions on interleaved pairs, layer
@@ -312,8 +279,6 @@ struct CudaEncoder::Impl {
         if (cls) return stage_cls(m, pinned, e);
         if (pool) return stage_pool(m, pinned, e);
         hy4 = m.projector() == "hy_v4_flash";
-        ling3 = m.projector() == "ling3vl";
-        merge_mid = ling3 ? h.proj : 4 * E;
         if (hy4) {
             const TensorRef* pt = m.find("v.position_embd.weight");
             const int64_t rows = pt && pt->ne.size() == 2 && pt->ne[0] == E ? pt->ne[1] : 0;
@@ -335,10 +300,10 @@ struct CudaEncoder::Impl {
         o_postw = take((size_t) E * 4);
         o_postb = take(hy4 ? 0 : (size_t) E * 4);
         o_newline = take(hy4 ? (size_t) proj * 4 : 0);
-        o_bm0 = take((size_t) merge_mid * 4);
+        o_bm0 = take((size_t) 4 * E * 4);
         o_bm2 = take((size_t) proj * 4);
-        o_wm0 = take((size_t) 4 * E * merge_mid * 2);
-        o_wm2 = take((size_t) merge_mid * proj * 2);
+        o_wm0 = take((size_t) 4 * E * 4 * E * 2);
+        o_wm2 = take((size_t) 4 * E * proj * 2);
         LO.assign(layers, {});
         for (LayerOff& y : LO) {
             y.ln1w = take(E * 4); y.ln1b = take(E * 4); y.ln2w = take(E * 4); y.ln2b = take(E * 4);
@@ -375,66 +340,40 @@ struct CudaEncoder::Impl {
             std::memcpy(image + off, t->data, (size_t) count * esize);
         };
         auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
-        auto b16 = [&](size_t off, const std::string& n, int64_t c) {
-            const auto* t = m.find(n);
-            if (!t || t->elems() != c) { ok = false; er = "missing or bad tensor " + n; return; }
-            if (t->type == 30) {
-                std::memcpy(image + off, t->data, (size_t) c * 2);
-            } else if (t->type == 1) {
-                const auto* src = (const uint16_t*) t->data;
-                auto* dst = (uint16_t*) (image + off);
-                for (int64_t i = 0; i < c; ++i) dst[i] = f32_to_bf16_host(f16_to_f32_host(src[i]));
-            } else {
-                ok = false;
-                er = "tensor " + n + " has unexpected type " + std::to_string(t->type);
-            }
-        };
+        auto b16 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 30, c, 2); };
         if (hy4) {
             f32(o_wpatch, "v.patch_embd.weight", (int64_t) E * 768);
             f32(o_newline, "v.image_newline", proj);
         } else {
-            const auto* w0 = m.find("v.patch_embd.weight");
-            const auto* w1 = m.find("v.patch_embd.weight.1");
-            const int64_t pc = (int64_t) E * 768;
-            if (w0 && w1 && w0->elems() == pc && w1->elems() == pc &&
-                (w0->type == 0 || w0->type == 1) && (w1->type == 0 || w1->type == 1)) {
-                auto rd = [](const TensorRef* t, size_t i) -> float {
-                    return t->type == 0 ? ((const float*) t->data)[i] : f16_to_f32_host(((const uint16_t*) t->data)[i]);
-                };
+            const auto* w0 = m.need("v.patch_embd.weight", 0, (int64_t) E * 768, er);
+            const auto* w1 = m.need("v.patch_embd.weight.1", 0, (int64_t) E * 768, er);
+            if (w0 && w1) {
                 float* w = (float*) (image + o_wpatch);
-                for (size_t i = 0; i < (size_t) pc; ++i) w[i] = rd(w0, i) + rd(w1, i);
+                for (size_t i = 0; i < (size_t) E * 768; ++i) w[i] = ((const float*) w0->data)[i] + ((const float*) w1->data)[i];
                 // a video group's taps apart: per channel, tap 0's 256 weights then tap 1's
                 float* w2 = (float*) (image + o_wpatch2);
                 for (size_t e = 0; e < (size_t) E; ++e)
                     for (size_t c = 0; c < 3; ++c) {
-                        for (size_t j = 0; j < 256; ++j) {
-                            w2[e * 1536 + c * 512 + j] = rd(w0, e * 768 + c * 256 + j);
-                            w2[e * 1536 + c * 512 + 256 + j] = rd(w1, e * 768 + c * 256 + j);
-                        }
+                        std::memcpy(w2 + e * 1536 + c * 512, (const float*) w0->data + e * 768 + c * 256, 256 * sizeof(float));
+                        std::memcpy(w2 + e * 1536 + c * 512 + 256, (const float*) w1->data + e * 768 + c * 256, 256 * sizeof(float));
                     }
-            } else {
-                ok = false;
-                er = "missing or bad v.patch_embd.weight{.1}";
-            }
+            } else ok = false;
         }
         f32(o_bpatch, "v.patch_embd.bias", E);
         f32(o_pos, "v.position_embd.weight", hy4 ? (int64_t) E * edge * edge : (int64_t) E * 2304);
         if (hy4) {
             f32(o_postw, "mm.pre_norm.weight", E);
-        } else if (ling3) {
-            f32(o_postw, "mm.input_norm.weight", E);
-            f32(o_postb, "mm.input_norm.bias", E);
         } else {
             f32(o_postw, "v.post_ln.weight", E);
             f32(o_postb, "v.post_ln.bias", E);
         }
-        f32(o_bm0, "mm.0.bias", merge_mid);
+        f32(o_bm0, "mm.0.bias", 4 * E);
         f32(o_bm2, "mm.2.bias", proj);
         if (hy4) {   // F32 convolutions in the file: the merge product's columns in merge order, bf16
             if (!hy4::merge_matrix(m, E, (uint16_t*) (image + o_wm0), er) || !hy4::out_matrix(m, E, proj, (uint16_t*) (image + o_wm2), er)) ok = false;
         } else {
-            b16(o_wm0, "mm.0.weight", (int64_t) 4 * E * merge_mid);
-            b16(o_wm2, "mm.2.weight", (int64_t) merge_mid * proj);
+            b16(o_wm0, "mm.0.weight", (int64_t) 4 * E * 4 * E);
+            b16(o_wm2, "mm.2.weight", (int64_t) 4 * E * proj);
         }
         for (int l = 0; ok && l < layers; ++l) {
             const std::string p = "v.blk." + std::to_string(l) + ".";
@@ -818,10 +757,10 @@ struct CudaEncoder::Impl {
         if (hy4) launch_rmsnorm(x, postw, act, n, eps, stream);
         else launch_layernorm(x, postw, postb, act, n, E, eps, stream);
         if (!host_tap("post_ln", act, (size_t) n * E, true)) return false;
-        if (!gemm_bf16(act, wm0, g, m, merge_mid, 4 * E)) return false;
-        if (hy4 || ling3) launch_bias_gelu_erf(g, bm0, act, m, merge_mid, stream);
-        else launch_bias_gelu(g, bm0, act, m, merge_mid, stream);
-        if (!gemm_bf16(act, wm2, g, m, proj, merge_mid)) return false;
+        if (!gemm_bf16(act, wm0, g, m, 4 * E, 4 * E)) return false;
+        if (hy4) launch_bias_gelu_erf(g, bm0, act, m, 4 * E, stream);
+        else launch_bias_gelu(g, bm0, act, m, 4 * E, stream);
+        if (!gemm_bf16(act, wm2, g, m, proj, 4 * E)) return false;
         if (hy4) launch_bias_copy_lines(g, bm2, newline, d_out, m, proj, ow, stream);
         else launch_bias_copy(g, bm2, d_out, m, proj, stream);
         out.resize((size_t) out_rows * proj);

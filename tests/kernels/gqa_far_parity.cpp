@@ -25,7 +25,7 @@
 
 namespace {
 
-constexpr int HD = 256;
+constexpr int NH = 24, NKV = 4, HD = 256, ROW = NKV * HD;   // ROW: values of one cell
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -49,14 +49,13 @@ void* host_bytes(size_t n) {   // page-locked, device-mapped: the same address o
 // host memory or on the card).  fp16 K/V or int8 codes with their fp16 scales.
 struct Cache {
     bool int8 = false;
-    int nkv = 0, row = 0;
     int64_t cells = 0, at = 0;
     uint16_t *k = nullptr, *v = nullptr;            // one buffer, fp16
     basalt::kernels::KvInt8 q8;                     // one buffer, int8
     uint16_t *nk = nullptr, *nv = nullptr;          // split: near_p
     basalt::kernels::KvInt8 n8;
     basalt::kernels::KvFar far_kv;                     // split: far
-    size_t bytes(int64_t n, bool scales) const { return (size_t) n * row * (int8 ? 1 : 2) / (scales ? 32 : 1); }
+    size_t bytes(int64_t n, bool scales) const { return (size_t) n * ROW * (int8 ? 1 : 2) / (scales ? 32 : 1); }
 
     bool on_host = false;
     Cache(const Cache&) = delete;
@@ -68,8 +67,7 @@ struct Cache {
         for (void* p : {(void*) far_kv.k, (void*) far_kv.v, (void*) far_kv.q8.k, (void*) far_kv.q8.v, (void*) far_kv.q8.ks, (void*) far_kv.q8.vs})
             if (p) (void) (on_host ? cudaFreeHost(p) : cudaFree(p));
     }
-    Cache(bool i8, int nkv_in, int64_t n, int64_t split, bool far_on_host, std::mt19937& rng)
-        : int8(i8), nkv(nkv_in), row(nkv_in * HD), cells(n), at(split), on_host(far_on_host) {
+    Cache(bool i8, int64_t n, int64_t split, bool far_on_host, std::mt19937& rng) : int8(i8), cells(n), at(split), on_host(far_on_host) {
         far_kv.at = split;
         const auto alloc_far = [&](size_t b) { return far_on_host ? host_bytes(b) : dev_bytes(b); };
         if (!int8) {
@@ -147,8 +145,13 @@ void report(const char* what, bool ok) {
 
 }  // namespace
 
-void run_parity(int NH, int NKV, std::mt19937& rng, int argc, char** argv) {
-    const int ROW = NKV * HD;
+int main(int argc, char** argv) {
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
+        std::printf("no GPU\n");
+        return 77;
+    }
+    std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
     const int64_t L = 6000, at = 3001;   // the split inside a 32-cell decode chunk and a 64-cell prompt tile
     const int TP = 300, TB = 2048;
@@ -174,7 +177,7 @@ void run_parity(int NH, int NKV, std::mt19937& rng, int argc, char** argv) {
     float *d_o1 = (float*) dev_bytes(out_floats * 4), *d_o2 = (float*) dev_bytes(out_floats * 4);
     float* d_qo = (float*) dev_bytes((size_t) 16 * NH * HD * 4);
     float* d_scr = (float*) dev_bytes(basalt::kernels::gqa_decode_scratch_floats(L, basalt::kernels::kGqaMaxWindow, NH) * 4);
-    const size_t split_floats = basalt::kernels::gqa_prompt_split_floats(TP, NH, basalt::kernels::kGqaPromptMaxSplits);
+    const size_t split_floats = basalt::kernels::gqa_prompt_split_floats(TP, NH, 8);
     float* d_split = (float*) dev_bytes(split_floats * 4);
     int32_t* d_pos = (int32_t*) dev_bytes(16 * 3 * 4);
     int32_t* d_at = (int32_t*) dev_bytes(2 * 4);
@@ -185,9 +188,9 @@ void run_parity(int NH, int NKV, std::mt19937& rng, int argc, char** argv) {
 
     for (const bool int8 : {false, true}) {
         const char* kv = int8 ? "int8" : "fp16";
-        char what[192];
+        char what[160];
         {   // the cache writes: rows at cells at - 2 .. at + 2, across the split, far cells in host memory
-            Cache c(int8, NKV, L, at, true, rng);
+            Cache c(int8, L, at, true, rng);
             const int T = 5;
             const int64_t cell0 = at - 2;
             std::vector<int32_t> pos((size_t) T * 3);
@@ -198,11 +201,11 @@ void run_parity(int NH, int NKV, std::mt19937& rng, int argc, char** argv) {
             basalt::kernels::attn_qk_prepare(d_qf, d_kr, d_vr, d_norm, d_norm, 1e-6f, rope, d_pos, T, NH, NKV, d_qo, c.nk, c.nv,
                                              cell0, nullptr, 256, true, 0, nullptr, c.n8, c.far_kv);
             ck(cudaDeviceSynchronize(), "prepare");
-            std::snprintf(what, sizeof what, "[NH=%d NKV=%d] %s attn_qk_prepare across the split", NH, NKV, kv);
+            std::snprintf(what, sizeof what, "%s attn_qk_prepare across the split: the two buffers hold the one buffer's bytes", kv);
             report(what, c.same());
         }
         // decode: far cells in host memory
-        Cache c(int8, NKV, L, at, true, rng);
+        Cache c(int8, L, at, true, rng);
         bool ok = true;
         for (int T = 1; T <= basalt::kernels::kGqaMaxWindow; ++T) {
             const int64_t p0 = L - T;
@@ -211,7 +214,7 @@ void run_parity(int NH, int NKV, std::mt19937& rng, int argc, char** argv) {
                                              nullptr, c.far_kv);
             ok = ok && same((size_t) T * NH * HD);
         }
-        std::snprintf(what, sizeof what, "[NH=%d NKV=%d] %s gqa_decode_attn, windows of 1-16 rows, far cells in host memory", NH, NKV, kv);
+        std::snprintf(what, sizeof what, "%s gqa_decode_attn, windows of 1-16 rows, far cells in host memory", kv);
         report(what, ok);
         {   // a device first cell (a captured window), and a window that ends before the split
             const int32_t a2[2] = {(int32_t) (L - 8), 0};
@@ -224,7 +227,7 @@ void run_parity(int NH, int NKV, std::mt19937& rng, int argc, char** argv) {
             basalt::kernels::gqa_decode_attn(d_q, c.nk, c.nv, NH, NKV, at - 40, 3, d_scr, L, d_o2, nullptr, nullptr, c.n8, nullptr,
                                              nullptr, c.far_kv);
             ok2 = ok2 && same((size_t) 3 * NH * HD);
-            std::snprintf(what, sizeof what, "[NH=%d NKV=%d] %s gqa_decode_attn, a device first cell and a window before the split", NH, NKV, kv);
+            std::snprintf(what, sizeof what, "%s gqa_decode_attn, a device first cell and a window before the split", kv);
             report(what, ok2);
         }
         {   // two segments in one launch: a split cache and a one-buffer one
@@ -242,11 +245,11 @@ void run_parity(int NH, int NKV, std::mt19937& rng, int argc, char** argv) {
             s2[0].far_kv = c.far_kv;
             basalt::kernels::gqa_decode_attn_segs(d_q, NH, NKV, s1, 2, d_scr, L, d_o1, nullptr);
             basalt::kernels::gqa_decode_attn_segs(d_q, NH, NKV, s2, 2, d_scr, L, d_o2, nullptr);
-            std::snprintf(what, sizeof what, "[NH=%d NKV=%d] %s gqa_decode_attn_segs, a split segment beside a one-buffer one", NH, NKV, kv);
+            std::snprintf(what, sizeof what, "%s gqa_decode_attn_segs, a split segment beside a one-buffer one", kv);
             report(what, same((size_t) 12 * NH * HD));
         }
         // prompt chunks: far cells in device memory (the stage copy)
-        Cache p(int8, NKV, L, at, false, rng);
+        Cache p(int8, L, at, false, rng);
         for (int cfg = 0; cfg < 3; ++cfg) {
             const int T = cfg < 2 ? TP : TB;
             const int64_t p0 = L - T;
@@ -261,8 +264,8 @@ void run_parity(int NH, int NKV, std::mt19937& rng, int argc, char** argv) {
                 okp = okp && same((size_t) T * NH * HD / 2);
             }
             static const char* shape[3] = {"300 rows", "300 rows split", "2048 rows"};
-            std::snprintf(what, sizeof what, "[NH=%d NKV=%d] %s gqa_prompt_attn%s, %s, far cells in device memory",
-                          NH, NKV, kv, int8 ? " (and _bf16)" : "", shape[cfg]);
+            std::snprintf(what, sizeof what, "%s gqa_prompt_attn%s, %s, far cells in device memory", kv, int8 ? " (and _bf16)" : "",
+                          shape[cfg]);
             report(what, okp);
         }
     }
@@ -273,7 +276,7 @@ void run_parity(int NH, int NKV, std::mt19937& rng, int argc, char** argv) {
         float* d_s = (float*) dev_bytes(basalt::kernels::gqa_decode_scratch_floats(N, 8, NH) * 4);
         for (const bool int8 : {true, false})
             for (const int64_t split : {N - 1, N / 2, (int64_t) 1}) {   // (about) none, half and all of the cells far
-                Cache b(int8, NKV, N, split, true, rng);
+                Cache b(int8, N, split, true, rng);
                 for (const int T : {1, 8}) {
                     cudaEvent_t e0, e1;
                     cudaEventCreate(&e0);
@@ -291,28 +294,11 @@ void run_parity(int NH, int NKV, std::mt19937& rng, int argc, char** argv) {
                     float ms = 0;
                     cudaEventElapsedTime(&ms, e0, e1);
                     const double us = 1000.0 * ms / reps, far_b = (double) b.bytes(N - b.at, false) * 2 * (int8 ? 1 + 1.0 / 32 : 1);
-                    std::printf("bench: [NH=%d NKV=%d] %s decode %d row(s) x %lld cells, %lld in host memory: %.1f us (%.1f GB/s of far K/V)\n",
-                                NH, NKV, int8 ? "int8" : "fp16", T, (long long) N, (long long) (N - b.at), us, far_b / us / 1e3);
-                    cudaEventDestroy(e0);
-                    cudaEventDestroy(e1);
+                    std::printf("bench: %s decode %d row(s) x %lld cells, %lld in host memory: %.1f us (%.1f GB/s of far K/V)\n",
+                                int8 ? "int8" : "fp16", T, (long long) N, (long long) (N - b.at), us, far_b / us / 1e3);
                 }
             }
-        cudaFree(d_s);
     }
-    for (void* p : {(void*) d_q, (void*) d_qb, (void*) d_qf, (void*) d_kr, (void*) d_vr, (void*) d_norm,
-                    (void*) d_o1, (void*) d_o2, (void*) d_qo, (void*) d_scr, (void*) d_split, (void*) d_pos, (void*) d_at})
-        cudaFree(p);
-}
-
-int main(int argc, char** argv) {
-    int n_dev = 0;
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
-        std::printf("no GPU\n");
-        return 77;
-    }
-    std::mt19937 rng(11);
-    run_parity(24, 4, rng, argc, argv);
-    run_parity(16, 2, rng, argc, argv);
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

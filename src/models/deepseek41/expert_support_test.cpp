@@ -31,10 +31,9 @@ int main() {
     ++pairs;
     std::printf("pack gate/up x down pairs at %lld x %lld (plus MXFP4 2048 x 2048): %d pairs, %s\n", (long long) kNEmbd,
                 (long long) kNFf, pairs, bad ? "FAIL" : "all taken");
-    // IQ4_NL gate/up is also supported; down-only formats (e.g. Q5_1) remain refused as gate/up
-    bad += !native_expert_supported(GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL, 2304, 768);
+    // IQ4_NL has down kernels only: refused as gate/up with every down type
     int bad2 = 0;
-    for (int d : down) bad2 += native_expert_supported(GGML_TYPE_Q5_1, d, kNEmbd, kNFf);
-    std::printf("Q5_1 as gate/up: %s\n", bad2 ? "FAIL" : "refused");
+    for (int d : down) bad2 += native_expert_supported(GGML_TYPE_IQ4_NL, d, kNEmbd, kNFf);
+    std::printf("IQ4_NL as gate/up: %s\n", bad2 ? "FAIL" : "refused");
     return bad || bad2 ? 1 : 0;
 }

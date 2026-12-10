@@ -31,6 +31,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <semaphore>
 #include <thread>
 #include <vector>
 
@@ -45,6 +46,8 @@ struct ExpertJobMulti {
     float* out[MAXT] = {};
     /// a native pack's activations (the layer's `vec_dot_type`), one per token.
     const void* nact[MAXT] = {};
+    /// optional per-job format override for v8 per-expert layers (falls back to batch format when null).
+    const NativeFmt* fmt = nullptr;
 };
 
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the
@@ -98,11 +101,17 @@ public:
     PoolAffinity affinity() const { return affinity_; }
 
     /// A native pack's layer (ggml-cpu arithmetic, `nact` activations): every expert split by rows across all threads.
+    /// The batch paths take turns: the protocol holds ONE batch at a time, so a pool shared by two tiers
+    /// (ExpertTierSpec::shared_pool, the split's two cards) has its drivers block until the other's batch is done -
+    /// which is what one worker budget for both cards means: all workers serve whichever card has CPU work.
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     /// run_split_multi_native in two halves: start publishes the layer's batch, which the workers take while the caller
     /// does other work; finish joins them and returns once every part is done. A layer of more than kMaxSplitMulti
-    /// experts runs whole in start. `jobs` and their buffers stay untouched until finish returns.
-    void start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
+    /// experts runs whole in start. Returns true iff the batch was left running and the caller owns the pool gate until
+    /// finish_split_multi_native (false for n <= 0 or n > kMaxSplitMulti, where the gate is not held). `jobs` and their
+    /// buffers stay untouched until finish returns. One driver holds the pool from start to finish; another driver's
+    /// batch waits for finish.
+    bool start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     void finish_split_multi_native();
 
     /// Pins worker i to the logical processors of `groups[i % groups.size()]` (one L3 cache each, platform::cpu_l3_groups)
@@ -136,7 +145,9 @@ public:
     static constexpr int kTasksPerThread = 12;
     static constexpr int kTasksPerThreadAvx2 = 8;   // the native multi-token path on AVX2
     /// Work for the parked workers between batches (not the host thread): `fn(ctx, worker, workers, stop)` runs once
-    /// per worker index and must return soon after `stop` reads true.  Returns at once.  The next batch, `idle_stop`
+    /// per worker index and must return soon after `stop` reads true.  Returns at once unless a driver holds the
+    /// batch gate (a batch in flight), which it waits for: the idle work must never overlap a batch, and the gate
+    /// is what keeps the `mode_` switch to idle from racing a batch's in-flight claims.  The next batch, `idle_stop`
     /// or the destructor raises `stop`, ends the claims and waits for every claimed job to return, so the work never
     /// overlaps a batch; it must not write anything a batch reads.
     using IdleFn = void (*)(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
@@ -202,6 +213,12 @@ private:
     /// Bump `epoch_`, and wake the workers that went to sleep.  Every publish goes through here.
     void publish();
 
+    /// The batch paths' driver gate: the protocol holds ONE batch at a time (see run_split_multi_native).  A gate, not
+    /// a mutex, because a start/finish pair's release may land on another thread (a decode window's finish_cpu runs
+    /// on the joiner).  A pool shared by two tiers (ExpertTierSpec::shared_pool) has its drivers take turns.
+    std::binary_semaphore batch_gate_{1};
+    std::atomic<bool> batch_held_{false};   // a start/finish pair holds the gate
+    void run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n);   // the caller holds the gate
     int n_ = 0;
     /// Workers with id < active_ take work; written only while every worker is parked, before the next publish.
     std::atomic<int> active_{0};
@@ -241,6 +258,7 @@ private:
     ExpertJobMulti* mjobs_ = nullptr;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeMaxFF];
+        alignas(64) float exl3_u[MAXT][kNativeMaxFF];   // pre-Hadamard up rows for 16-row EXL3 pool splitting
         ActQ a2[MAXT];
         alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // native down activations
     };
@@ -273,9 +291,12 @@ private:
     mutable std::atomic<uint64_t> warm_sink_{0};
     static void warm_work(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;
+    int fused_gu_gran_ = 1, fused_d_gran_ = 1;
     /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then
     /// `fused_tail_` quarter-size ones.
     int part_row(int part, int parts, int rows) const;
+    /// Granularity-aligned variant for STQ/EXL3 (exact multiples of `gran`, single-block tail, zero empty tasks).
+    int part_row_gran(int part, int parts, int rows, int gran) const;
     /// Sets up one batch of at most kMaxSplitMulti experts: its parts per expert; the tasks it makes and the gate/up
     /// share of its bytes.
     int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share);
@@ -285,6 +306,8 @@ private:
     double pend_gu_share_ = 0;
     std::chrono::steady_clock::time_point pend_t0_{};
     std::vector<SplitBufMulti> split_multi_;
+    struct Exl3PoolBuf;
+    std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
 };

@@ -20,7 +20,7 @@
 
 namespace basalt::kernels {
 
-constexpr int kDmCap = 256;          ///< entries per window: up to 32 single-card rows x top-8 fit
+constexpr int kDmCap = 256;          ///< entries per window (one entry per thread of a 256-thread block)
 constexpr int kDmMaxX = 2;           ///< peer cards past the first, each with its own ring, doorbell and done word
 
 /// One ring (layer) as the route kernel publishes it to mapped memory.
@@ -185,7 +185,13 @@ size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff);
 /// kernel for a model with Q2_0 gate/up layers.
 int dec_moe_peer_blocks(bool q2 = false);
 /// Whether the persistent kernels cover this layer's expert formats (`up_type`: the up rows' type, -1 for gu_type's).
-bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1);
+/// `peer`: the peer card's kernel too (experts up to 640 wide, in 32-value steps); without it CUDA0's grouped kernels
+/// take any width they support.
+bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1, bool peer = true);
+/// Whether a layer joins the tail: the persistent kernels cover its formats, or its activation is the float rows
+/// (`gu_act == kNativeActF32`, the EXL3 layers), which the grouped kernels read and need no peer kernel, so only
+/// without a peer. The route kernel needs whole 256-value rows.
+bool dec_moe_layer_ok(const basalt::kernels::cpu::NativeFmt& f, bool has_peer);
 /// Launches the peer window (cooperative) on `stream` of the current device; false on a launch error.
 bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2 = false);
 /// Entries one dec_moe_table_put launch carries in its arguments.

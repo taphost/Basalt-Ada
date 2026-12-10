@@ -39,10 +39,9 @@ public:
     Mmproj& operator=(const Mmproj&) = delete;
 
     /// Reads the projector GGUF at `range` in place (a whole file, or the `vision/mmproj` section of a .basalt; mapped
-    /// when `prefer_mmap` is true or the file system refuses unbuffered reads), parses the header and checks it is the
-    /// `projector` type. False with `err` otherwise.
-    bool open(const core::FileRange& range, std::string& err, const char* projector = "qwen3vl_merger",
-              bool prefer_mmap = false);
+    /// when the file system refuses unbuffered reads), parses the header and checks it is the `projector` type.  False
+    /// with `err` otherwise.
+    bool open(const core::FileRange& range, std::string& err, const char* projector = "qwen3vl_merger");
 
     /// Drops the file's bytes: tensor pointers are invalid afterwards, hp() stays.  For callers that copied the weights.
     void release();

@@ -1,4 +1,4 @@
-﻿// tests/kernels/cpu/iq1_avx2_test.cpp - bit-exact parity and microbenchmark for AVX2 multi-token
+// tests/kernels/cpu/iq1_avx2_test.cpp - bit-exact parity and microbenchmark for AVX2 multi-token
 // IQ1_S (19) and IQ1_M (29) expert rows against ggml-cpu's single-token vec_dot.
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/iq1_avx2.hpp"

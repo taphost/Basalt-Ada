@@ -1,9 +1,9 @@
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
-#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include <string>
 #include <future>
 
@@ -19,6 +19,8 @@ int Prefill::Run::Chunk::finish() {
         owner.stats_.experts_dma += iss_dma;
     }
     owner.stats_.tokens += T;
+    // the rows leave the chunk in FP32: to the next stage, to the chunk callback, or kept for the next run
+    if (owner.next_ != nullptr || owner.on_chunk) r_widen(m.Rb, T * D, m.cs);
     core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
     if (owner.next_ != nullptr && owner.keep_last_ && c0 + T >= n) return 0;   // kept: its later layers run on this card next
     if (owner.next_ != nullptr && owner.keep_last_ && owner.keep_here && owner.keep_here(p0 + T)) return 1;   // kept, and the run ends with it
@@ -46,9 +48,6 @@ int Prefill::Run::Chunk::finish() {
         });
         owner.hand_buf_ ^= 1;
         return 0;   // the last stage reports the chunk (on_chunk)
-    }
-    if (owner.next_ == nullptr && owner.dflash2_ != nullptr && !owner.dflash2_defer_commit_) {
-        if (!owner.dflash2_->commit_prefill(p0, T, run.pos0 + run.n, m.cs, err)) return -1;
     }
     if (owner.on_chunk || owner.on_stage_chunk) {
         if (cudaStreamSynchronize(m.cs) != cudaSuccess) {

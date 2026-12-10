@@ -286,7 +286,7 @@ def _dflash2_section(m: ModelFile, meta: dict, hidden: int, die):
             return S._bf16_to_f32(np.frombuffer(raw, "<u2").reshape(t["shape"])), list(t["shape"])
         if t["type"] == "Q8_0":
             b = np.frombuffer(raw, np.uint8).reshape(-1, 34)
-            sf = b[:, :2].view("<u2").reshape(-1).copy().astype(np.float16).astype(np.float32)
+            sf = b[:, :2].copy().view("<f2").reshape(-1).astype(np.float32)
             q = b[:, 2:].view(np.int8).astype(np.float32)
             return (q * sf[:, None]).reshape(t["shape"]), list(t["shape"])
         die(f"legacy-pack: dflash2 tensor {name} has type {t['type']}, expected BF16 or Q8_0")

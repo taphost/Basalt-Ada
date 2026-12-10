@@ -1,7 +1,7 @@
 // tests/models/qwen4exp/kernels/qsa_dec_fused_parity.cpp - qsa_dec_kv_post / qsa_dec_q_post against the separate kernels the verify
-// window ran, including rotated Q4_0 or INT8 appends with a host copy. Checks bitwise parity for windows of
-// 1..8 rows at every block phase, then measures the separate and fused stages.
-//   qsa_dec_fused_parity [iters] [split] [q4]
+// window ran, including rotated Q4_0 or NVFP4 or INT8 appends with a host copy. Checks bitwise parity for windows of
+// 1..8 rows at every block phase, with and without a rotary offset, then measures the separate and fused stages.
+//   qsa_dec_fused_parity [iters] [split] [q4] [fp4]   (fp4: NVFP4 blocks instead of Q4_0; needs q4)
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
@@ -64,6 +64,11 @@ int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
     const bool split = argc > 2 && std::atoi(argv[2]) != 0;   // kv_post as its two parts
     const bool q4 = argc > 3 && std::atoi(argv[3]) != 0;
+    const bool fp4 = argc > 4 && std::atoi(argv[4]) != 0;   // NVFP4 in the same 18-byte slots
+    if (fp4 && !q4) {
+        std::fprintf(stderr, "fp4 needs q4\n");
+        return 2;
+    }
     const k::QsaShapes s = k::qsa_real_shapes();
     const int NKV = (int) s.n_head_kv, HD = (int) s.head_dim, NH = (int) s.n_head, IQ = (int) s.idx_n_head,
               ID = (int) s.idx_dim, P = (int) s.page_size;
@@ -134,16 +139,16 @@ int main(int argc, char** argv) {
                 k::fwht256_cuda(vcur, vrot, n * NKV, cs);
                 for (int t = 0; t < n; ++t)
                     k::kv_append_q4_step(x.k4, x.v4, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
-                                         vrot + t * NKV * HD, s, cs, &hp);
+                                         vrot + t * NKV * HD, s, cs, &hp, fp4);
             } else {
                 for (int t = 0; t < n; ++t)
                     k::kv_append_q8_step(x.kq, x.vq, x.ks, x.vs, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
                                          vcur + t * NKV * HD, s, cs, &hp);
             }
-            const k::QsaIndexerBuffers ib{x.tail, x.dead, x.pooled, x.bpos};
+            const k::QsaIndexerBuffers ib{x.tail, x.dead, x.pooled, (int64_t) ID, x.bpos};
             for (int t = 0; t < n; ++t)
                 k::native_qsa_indexer_append(raw + t * ID, steps + t * k::kStepCount + k::kStepPos, 0, iknorm, 1e-6f, ib,
-                                             s, max_cells, sc, cs);
+                                             s, max_cells, sc, cs, pos_k + t * NKV);
             ck(cudaMemcpy2DAsync(qcur[0], (size_t) HD * 4, qfull, (size_t) HD * 2 * 4, (size_t) HD * 4, (size_t) (n * NH),
                                  cudaMemcpyDeviceToDevice, cs), "split");
             k::native_qsa_rms_norm_weighted(qcur[0], qnorm, qcur[0], HD, n * NH, 1e-6f, cs);
@@ -161,8 +166,8 @@ int main(int argc, char** argv) {
             k::QsaDecKvPost a;
             a.kcur = kc; a.vcur = vcur; a.pos_k = pos_k; a.k_norm = knorm; a.steps = steps;
             a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; a.page_table = d_table; a.host = hp;
-            a.k_q4 = x.k4; a.v_q4 = x.v4;
-            a.idx_raw = raw; a.idx_k_norm = iknorm; a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled;
+            a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = fp4;
+            a.idx_raw = raw; a.idx_k_norm = iknorm; a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.pooled_stride = (int) ID;
             a.block_pos = x.bpos; a.tail_snap = x.snap; a.max_cells = max_cells; a.eps = 1e-6f;
             if (split) {   // the indexer part, then the K/V part
                 a.part = 2;
@@ -185,11 +190,12 @@ int main(int argc, char** argv) {
         for (int n : ns) {
             if (p + n >= max_cells) break;
             std::vector<int32_t> hs((size_t) MT * k::kStepCount), hp((size_t) MT * (NH + NKV + IQ));
+            const int32_t off = rep % 2 ? 37 : 0;   // an image prompt's rotary offset on every other pass
             for (int t = 0; t < n; ++t) {
                 k::qsa_step_fill(hs.data() + t * k::kStepCount, p + t, s);
-                for (int h = 0; h < NH; ++h) hp[t * NH + h] = (int32_t) (p + t);
-                for (int h = 0; h < NKV; ++h) hp[MT * NH + t * NKV + h] = (int32_t) (p + t);
-                for (int h = 0; h < IQ; ++h) hp[MT * (NH + NKV) + t * IQ + h] = (int32_t) (p + t);
+                for (int h = 0; h < NH; ++h) hp[t * NH + h] = (int32_t) (p + t) + off;
+                for (int h = 0; h < NKV; ++h) hp[MT * NH + t * NKV + h] = (int32_t) (p + t) + off;
+                for (int h = 0; h < IQ; ++h) hp[MT * (NH + NKV) + t * IQ + h] = (int32_t) (p + t) + off;
             }
             up(steps, hs);
             up(pos, hp);
@@ -225,7 +231,8 @@ int main(int argc, char** argv) {
                     compare_cpu(k_before_rotation, k1);
                     compare_cpu(q_before_rotation, q1);
                     const double relative = max_error / std::max(max_ref, 1e-30);
-                    std::printf("Q4_0 CPU rotation: max abs %.3g | relative max %.3g\n", max_error, relative);
+                    std::printf("%s CPU rotation: max abs %.3g | relative max %.3g\n", fp4 ? "NVFP4" : "Q4_0", max_error,
+                                relative);
                     if (relative > 1e-6) ++g_fail;
                 }
             }
@@ -279,7 +286,8 @@ int main(int argc, char** argv) {
         cmp("q_idx (last window)", ndiff(af.data(), bf.data(), af.size()));
     }
     if (bad) ++g_fail;
-    std::printf("%s: %d windows, %lld cells: %s\n", q4 ? "Q4_0" : "int8", windows, (long long) p, bad ? "FAIL" : "bitwise");
+    std::printf("%s: %d windows, %lld cells: %s\n", !q4 ? "int8" : (fp4 ? "NVFP4" : "Q4_0"), windows, (long long) p,
+                bad ? "FAIL" : "bitwise");
     // microbench: a window of n rows at a block-completing position
     for (int n : {1, 2, 3, 4, 8}) {
         float ms[2] = {0, 0};

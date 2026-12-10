@@ -6,6 +6,7 @@
 #include "basalt/prefill/q8_gemm.hpp"
 
 #include <cuda.h>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -72,8 +73,6 @@ __device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsig
         : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
 }
-__device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
-
 #if BASALT_CUDA_CC >= 90
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
@@ -98,6 +97,7 @@ __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* m, int k, int r,
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(su(dst)), "l"(m), "r"(k), "r"(r), "r"(su(b)) : "memory");
 }
+__device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
 
 __global__ __launch_bounds__(160, 2)
 void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
@@ -249,6 +249,12 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
             for (int mr = 0; mr < MR; ++mr) {
                 const int r = row0 + r_off + mr * 8;
                 if (r < seg.rows) {
+                    if (p.epi == (int) Epilogue::StoreBF16) {
+                        // the FP32 sums rounded once to BF16, two neighbours as one word (ld in BF16 elements)
+                        const __nv_bfloat162 b2 = __floats2bfloat162_rn(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                        *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<uint16_t*>(seg.dst) + (int64_t) tk * seg.ld + r) = b2;
+                        continue;
+                    }
                     float2* dst = reinterpret_cast<float2*>(orow + r);
                     if (p.epi == (int) Epilogue::Add) {
                         float2 v = *dst;
@@ -331,6 +337,10 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
     const int am = lane >> 3;
     const int a_row = (lane & 7) + ((am & 1) << 3);
     const int a_col = (am >> 1) * 16;
+    // ldsm4's four matrices of a pair of 8-row weight blocks: (block, k 0-15), (block, k 16-31), (block + 1, k 0-15), (block + 1, k 16-31),
+    // so each block's B fragment is two adjacent registers
+    const int b_row = (lane & 7) + ((am >> 1) << 3);
+    const int b_col = (am & 1) * 16;
     const int g = lane >> 2, c2 = 2 * (lane & 3);
     const int t_off = wtk * WTOK + g, r_off = wrw * WROW + c2;
 
@@ -354,7 +364,7 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
                 ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + sw(wtk * WTOK + mt * 16 + a_row, ks * 32 + a_col)));
 #pragma unroll
             for (int m2 = 0; m2 < MR; m2 += 2)
-                ldsm4(b[m2][0], b[m2 + 1][0], b[m2][1], b[m2 + 1][1], su(ws + sw(wrw * WROW + m2 * 8 + a_row, ks * 32 + a_col)));
+                ldsm4(b[m2][0], b[m2][1], b[m2 + 1][0], b[m2 + 1][1], su(ws + sw(wrw * WROW + m2 * 8 + b_row, ks * 32 + b_col)));
         };
         ld(0, af[0], bf[0]);
 #pragma unroll
@@ -399,6 +409,12 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
             for (int mr = 0; mr < MR; ++mr) {
                 const int r = row0 + r_off + mr * 8;
                 if (r < seg.rows) {
+                    if (p.epi == (int) Epilogue::StoreBF16) {
+                        // the FP32 sums rounded once to BF16, two neighbours as one word (ld in BF16 elements)
+                        const __nv_bfloat162 b2 = __floats2bfloat162_rn(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                        *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<uint16_t*>(seg.dst) + (int64_t) tk * seg.ld + r) = b2;
+                        continue;
+                    }
                     float2* dst = reinterpret_cast<float2*>(orow + r);
                     if (p.epi == (int) Epilogue::Add) {
                         float2 v = *dst;
@@ -428,6 +444,7 @@ constexpr int smem_bytes_ada() {
     return ST * BT * BK + ST * BR * BK + ST * 4 * BT * (int) sizeof(float) + ST * 4 * BR * (int) sizeof(__half);
 }
 
+__device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
 __device__ __forceinline__ void cp16_z(void* dst, const void* src, bool ok) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(su(dst)), "l"(src), "r"(ok ? 16 : 0) : "memory");
 }
@@ -583,19 +600,30 @@ void gemm_64x64_ada_kernel(const AdaArgs p) {
         for (int h = 0; h < 2; ++h) {
             const int tk = tok0 + t_off + mt * 16 + h * 8;
             if (tk >= p.ntok) continue;
-            float* orow = seg.dst + (int64_t) tk * seg.ld;
+            if (p.epi == (int) Epilogue::StoreBF16) {
+                uint16_t* orow16 = reinterpret_cast<uint16_t*>(seg.dst) + (int64_t) tk * seg.ld;
 #pragma unroll
-            for (int mr = 0; mr < MR; ++mr) {
-                const int r = row0 + r_off + mr * 8;
-                if (r < seg.rows) {
-                    float2* dst = reinterpret_cast<float2*>(orow + r);
-                    if (p.epi == (int) Epilogue::Add) {
-                        float2 v = *dst;
-                        v.x += acc[mt][mr][2 * h];
-                        v.y += acc[mt][mr][2 * h + 1];
-                        *dst = v;
-                    } else {
-                        *dst = make_float2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                for (int mr = 0; mr < MR; ++mr) {
+                    const int r = row0 + r_off + mr * 8;
+                    if (r < seg.rows)
+                        *reinterpret_cast<__nv_bfloat162*>(orow16 + r) =
+                            __floats2bfloat162_rn(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                }
+            } else {
+                float* orow = static_cast<float*>(seg.dst) + (int64_t) tk * seg.ld;
+#pragma unroll
+                for (int mr = 0; mr < MR; ++mr) {
+                    const int r = row0 + r_off + mr * 8;
+                    if (r < seg.rows) {
+                        float2* dst = reinterpret_cast<float2*>(orow + r);
+                        if (p.epi == (int) Epilogue::Add) {
+                            float2 v = *dst;
+                            v.x += acc[mt][mr][2 * h];
+                            v.y += acc[mt][mr][2 * h + 1];
+                            *dst = v;
+                        } else {
+                            *dst = make_float2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                        }
                     }
                 }
             }
@@ -639,6 +667,72 @@ __global__ void quantize_q8_planes_scalar_kernel(const float* __restrict__ x, in
     const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
     codes[r * cols + (k << 5) + lane] = (int8_t) __float2int_rn(v * id);
     if (lane == 0) scales[k * sc_ld + r] = d;
+}
+
+// quantize_q8_planes_vec4_kernel over 16-bit rows: a warp takes four blocks of 32, a lane four values (8 bytes)
+__global__ void quantize_q8_planes_h4_kernel(const uint16_t* __restrict__ x, bool bf16, int64_t rows, int64_t cols,
+                                             int64_t ld, int64_t sc_ld, int8_t* __restrict__ codes,
+                                             float* __restrict__ scales) {
+    const int64_t nb = cols >> 5;
+    const int64_t b0 = (((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5) * 4;
+    const int lane = (int) (threadIdx.x & 31);
+    const int sub = lane >> 3, idx = (lane & 7) * 4;
+    const int64_t b = b0 + sub;
+    if (b >= rows * nb) return;
+    const int64_t r = b / nb, k = b - r * nb;
+    const uint2 u = *reinterpret_cast<const uint2*>(x + r * ld + (k << 5) + idx);
+    const auto wide = [bf16](uint32_t h) {
+        return bf16 ? __uint_as_float(h << 16) : __half2float(__ushort_as_half((unsigned short) h));
+    };
+    const float v0 = wide(u.x & 0xffffu), v1 = wide(u.x >> 16), v2 = wide(u.y & 0xffffu), v3 = wide(u.y >> 16);
+    const unsigned mask = 0xffu << (sub * 8);
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(mask, amax, o));
+    const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    char4 q{(signed char) __float2int_rn(v0 * id), (signed char) __float2int_rn(v1 * id),
+            (signed char) __float2int_rn(v2 * id), (signed char) __float2int_rn(v3 * id)};
+    *reinterpret_cast<char4*>(codes + r * cols + (k << 5) + idx) = q;
+    if ((lane & 7) == 0) scales[k * sc_ld + r] = d;
+}
+
+// quantize_q8_planes_scalar_kernel over 16-bit rows (one warp a block of 32)
+__global__ void quantize_q8_planes_h_kernel(const uint16_t* __restrict__ x, bool bf16, int64_t rows, int64_t cols,
+                                            int64_t ld, int64_t sc_ld, int8_t* __restrict__ codes,
+                                            float* __restrict__ scales) {
+    const int64_t nb = cols >> 5;
+    const int64_t b = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b >= rows * nb) return;
+    const int lane = (int) (threadIdx.x & 31);
+    const int64_t r = b / nb, k = b - r * nb;
+    const uint16_t u = x[r * ld + (k << 5) + lane];
+    const float v = bf16 ? __uint_as_float((uint32_t) u << 16) : __half2float(__ushort_as_half(u));
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    codes[r * cols + (k << 5) + lane] = (int8_t) __float2int_rn(v * id);
+    if (lane == 0) scales[k * sc_ld + r] = d;
+}
+
+// one Q8_0 block a warp: lane l moves code l; lane 0 the scale, into the transposed plane (row r's block k at
+// k * sc_ld + r)
+__global__ void from_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t row0, int64_t rows, int64_t nb,
+                                 int64_t sc_ld, int8_t* __restrict__ codes, uint16_t* __restrict__ scales_t) {
+    const int64_t b = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b >= rows * nb) return;
+    const int lane = (int) (threadIdx.x & 31);
+    const int64_t r = b / nb, k = b - r * nb;
+    const uint8_t* bp = blocks + ((row0 + r) * nb + k) * 34;
+    codes[(r * nb + k) * 32 + lane] = (int8_t) bp[2 + lane];
+    if (lane == 0) scales_t[k * sc_ld + r] = (uint16_t) bp[0] | ((uint16_t) bp[1] << 8);
+}
+
+__global__ void zero_scale_tail_kernel(int64_t rows, int64_t nb, int64_t sc_ld, uint16_t* __restrict__ scales_t) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t pad = sc_ld - rows;
+    if (i >= nb * pad) return;
+    scales_t[(i / pad) * sc_ld + rows + i % pad] = 0;
 }
 
 __global__ void transpose_scales_kernel(const uint16_t* __restrict__ src, int64_t rows, int64_t nb, int64_t dst_ld,
@@ -734,6 +828,41 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
     ck("quantize");
 }
 
+void quantize_h(const uint16_t* x, bool bf16, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream) {
+    if (rows <= 0) return;
+    if (cols % 64 != 0) {
+        basalt::log::error("basalt", "prefill q8: quantize cols %lld", (long long) cols);
+        std::exit(1);
+    }
+    const int64_t nblocks = rows * (cols >> 5);
+    if (((uintptr_t) x & 7) == 0 && (ld & 3) == 0 && (((uintptr_t) act) & 3) == 0) {
+        quantize_q8_planes_h4_kernel<<<(unsigned) (((nblocks + 3) / 4 + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+            x, bf16, rows, cols, ld, act_scale_ld(rows), static_cast<int8_t*>(act), act_scales(act, rows, cols));
+    } else {
+        quantize_q8_planes_h_kernel<<<(unsigned) ((nblocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+            x, bf16, rows, cols, ld, act_scale_ld(rows), static_cast<int8_t*>(act), act_scales(act, rows, cols));
+    }
+    ck("quantize_h");
+}
+
+void from_q8_0(const void* blocks, int64_t row0, int64_t rows, int64_t cols, int8_t* codes, uint16_t* scales_t,
+               void* stream) {
+    if (rows <= 0) return;
+    if (cols % 32 != 0) {
+        basalt::log::error("basalt", "prefill q8: from_q8_0 cols %lld", (long long) cols);
+        std::exit(1);
+    }
+    const int64_t nb = cols >> 5, sc_ld = scale_plane_ld(rows);
+    const int64_t nblocks = rows * nb;
+    from_q8_0_kernel<<<(unsigned) ((nblocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint8_t*>(blocks), row0, rows, nb, sc_ld, codes, scales_t);
+    if (sc_ld > rows) {
+        const int64_t n = nb * (sc_ld - rows);
+        zero_scale_tail_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(rows, nb, sc_ld, scales_t);
+    }
+    ck("from_q8_0");
+}
+
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi,
                     void* stream) {
     if (rows <= 0 || nseg < 1) return;
@@ -741,20 +870,23 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
-#if BASALT_CUDA_CC >= 90
     static std::atomic<bool> configured[64];
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev >= 0 && dev < 64 && !configured[dev].load(std::memory_order_acquire)) {
+#if BASALT_CUDA_CC >= 90
         cudaFuncSetAttribute(gemm_64x64_ws_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<64, 64>());
         cudaFuncSetAttribute(gemm_128x128_u16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<128, 128>());
+#else
+        cudaFuncSetAttribute(gemm_64x64_ada_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes_ada<64, 64>());
+#endif
         configured[dev].store(true, std::memory_order_release);
     }
     int tiles_128 = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
         if (s.rows <= 0 || s.rows % 2 != 0 || !s.w_scales_t || ((uintptr_t) s.w & 15) != 0 ||
-            ((uintptr_t) s.w_scales_t & 15) != 0 || ((uintptr_t) s.dst & 7) != 0 || s.ld_dst % 2 != 0 ||
+            ((uintptr_t) s.w_scales_t & 15) != 0 || ((uintptr_t) s.dst & (epi == Epilogue::StoreBF16 ? 3 : 7)) != 0 || s.ld_dst % 2 != 0 ||
             s.ld_dst < s.rows) {
             basalt::log::error("basalt", "prefill q8: segment %d: [%lld x %lld] matrix, ld %lld", i, (long long) s.rows,
                                (long long) w_cols, (long long) s.ld_dst);
@@ -762,6 +894,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         }
         tiles_128 += (int) ((s.rows + 127) / 128);
     }
+#if BASALT_CUDA_CC >= 90
     const int tok_128 = (int) ((rows + 127) / 128);
     const bool use_128 = (rows >= 1024 && tiles_128 >= 32 && tok_128 * tiles_128 >= 800);
     const int bt = use_128 ? 128 : 64;
@@ -793,19 +926,13 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         gemm_64x64_ws_kernel<<<grid, 160, smem_bytes<64, 64>(), (cudaStream_t) stream>>>(p);
     }
 #else
+    (void) tiles_128;
     constexpr int bt = 64, br = 64;
     AdaArgs p{};
     p.act = static_cast<const int8_t*>(act);
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
-        if (s.rows <= 0 || s.rows % 2 != 0 || !s.w_scales_t || ((uintptr_t) s.w & 15) != 0 ||
-            ((uintptr_t) s.w_scales_t & 15) != 0 || ((uintptr_t) s.dst & 7) != 0 || s.ld_dst % 2 != 0 ||
-            s.ld_dst < s.rows) {
-            basalt::log::error("basalt", "prefill q8: segment %d: [%lld x %lld] matrix, ld %lld", i, (long long) s.rows,
-                               (long long) w_cols, (long long) s.ld_dst);
-            std::exit(1);
-        }
         p.w[i] = s.w;
         p.seg[i] = {reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, (int) s.rows,
                     (int) scale_plane_ld(s.rows), tiles};
@@ -822,7 +949,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     p.a_sc_ld = (int) act_scale_ld(rows);
     p.epi = (int) epi;
     const unsigned grid = (unsigned) (p.tok_tiles * p.total_tiles);
-    gemm_64x64_ada_kernel<<<grid, 128, smem_bytes_ada<bt, br>(), (cudaStream_t) stream>>>(p);
+    gemm_64x64_ada_kernel<<<grid, 128, smem_bytes_ada<64, 64>(), (cudaStream_t) stream>>>(p);
 #endif
     ck("gemm");
 }

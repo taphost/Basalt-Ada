@@ -197,8 +197,6 @@ void attention_decode_int8_test_set_slices(int slices);
 
 /// out[r] = attn[r] * sigmoid(yq[r][kOffGate..]), the attention output gated by its own row's gate projection.
 void attn_gate(const float* attn, const float* yq, int rows, float* out, void* stream, int64_t yq_ld = kProjQ);
-/// Same as attn_gate followed by native_quantize_q8_1(out, xq, kHeads * kHeadDim, rows, stream), fused in one launch.
-void attn_gate_q8_1(const float* attn, const float* yq, int rows, void* xq, void* stream, int64_t yq_ld = kProjQ);
 
 // ---- the sublayers' output convolutions --------------------------------------------------------------------------------
 
@@ -253,18 +251,15 @@ void moe_cpu_merge(const int32_t* ids, int rows, int k, const unsigned long long
 void router_select_plan(const float* logits, const float* bias, int rows, int k, int n_expert, float weight_scale,
                         int32_t* ids, float* weights, const unsigned long long* blobs, unsigned long long* ptr,
                         int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream,
-                        uint32_t* tally = nullptr, unsigned long long* rec_blobs = nullptr, int32_t* rec_n = nullptr,
-                        float cache_bias = 0.0f, int tail_skip = 0);
+                        uint32_t* tally = nullptr, unsigned long long* rec_blobs = nullptr, int32_t* rec_n = nullptr);
 constexpr int kAheadExperts = basalt::kernels::kPlanAhead;   ///< the groups of a visit moe_plan records (rec_blobs, rec_n) for the next window
 /// The lookups of a window's first `rows` rows (the rows it keeps): for each of `visits` visits, ids[v][r][j] (row r of at
 /// most `row_stride`, k choices) adds 1 to tally[layer[v] * n_expert + id]. One block a visit.
 void heat_fold(const int32_t* ids, const int32_t* layer, int visits, int row_stride, int rows, int k, int n_expert,
                uint32_t* tally, void* stream);
-/// Requests into L2 the first `bytes` of each of the *n blobs (moe_plan's record of a visit); on sm_90+ 32 blocks keep one
-/// 128 KiB bulk prefetch in flight; on Ada/Ampere opt-in via BASALT_ADA_READAHEAD=1 (skipped by default).
+/// Requests into L2 the first `bytes` of each of the *n blobs (moe_plan's record of a visit), 32 blocks each keeping one
+/// 128 KiB step in flight: run on a side stream while the glue before the experts runs; reads only.
 void expert_read_ahead(const unsigned long long* blobs, const int32_t* n, uint64_t bytes, void* stream);
-/// Whether expert_read_ahead is enabled on the compiled architecture (true on sm_90+, false by default on < sm_90).
-bool expert_read_ahead_enabled();
 /// Reads [p, p + bytes) once through L2 with `blocks` blocks of 256 threads: a matrix the next kernel reads, while the card
 /// would otherwise wait. Nothing keeps the lines in L2 afterwards. Writes nothing but, at most, the word at `sink`.
 void l2_fill(const void* p, uint64_t bytes, int blocks, uint32_t* sink, void* stream);
@@ -359,7 +354,6 @@ struct PostAttn {
     const float* query = nullptr;
     const float* norm = nullptr;
     float eps = 1e-6f;
-    void* q8 = nullptr;
     void* xh = nullptr;
     bool xh_bf16 = false;              ///< expert_input's type for the layer
     float* norm_out = nullptr;
@@ -392,12 +386,6 @@ struct MoeFinish {
 
 /// The activation rows' element type of a layer whose experts are `type`: true for bf16.
 constexpr bool expert_input_bf16(int type) { return type == 46; }
-/// Whether `experts_gate_up` / `experts_down` support a layer's expert formats (NVFP4=40 or MXFP8=46, gate/up/down alike).
-/// Other quant formats (Q8_0, Q4_K, IQ4_XS, IQ3_XS, mixed) fall back to `native_expert_grouped` + `experts_finish`.
-constexpr bool expert_tile_supported(int gu_type, int d_type, int up_type = -1) {
-    const int u = up_type < 0 ? gu_type : up_type;
-    return (gu_type == 40 || gu_type == 46) && d_type == gu_type && u == gu_type;
-}
 /// Bytes of the experts' scratch for `pairs` (row, slot) pairs: the down's input rows.
 size_t expert_h_bytes(int pairs, int64_t n_ff);
 /// Ints of the finish tickets (zeroed once; each call leaves them zero).

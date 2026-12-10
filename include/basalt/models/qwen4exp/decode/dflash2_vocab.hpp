@@ -1,5 +1,5 @@
 // include/basalt/models/qwen4exp/decode/dflash2_vocab.hpp - the DFlash 2 head's draft vocabulary (host only): which rows
-// the head scores, the pack's list (or default BPE base + special tail), and the context rows a conversation adds.
+// the head scores, the pack's list as bind accepts it, and the context rows a conversation adds to it.
 #pragma once
 
 #include "basalt/core/model_file.hpp"
@@ -13,6 +13,10 @@ namespace basalt::core {
 
 /// What the drafter's head scores: every row, or the draft vocabulary's rows by id.
 enum class Dflash2Head { Whole, Listed };
+
+/// The head's mode: a pack's draft vocabulary of `list_bytes` (0: none) decides Listed. Bind refuses a list it cannot
+/// read (of any size, a wrong one included) rather than treating it as absent.
+inline Dflash2Head dflash2_head_mode(uint64_t list_bytes) { return list_bytes > 0 ? Dflash2Head::Listed : Dflash2Head::Whole; }
 
 /// The base tier of a draft vocabulary of `n` int32 ids (its ids up to the first descent; an added tier may follow) the
 /// head scores: its length, when the list holds 1 .. n_vocab ids and the tier's ids are strictly ascending (so distinct),
@@ -48,22 +52,8 @@ inline bool dflash2_read_list(const FileRange& r, int64_t n_vocab, int top_k, st
     return true;
 }
 
-/// Fallback BPE draft vocabulary for packs without `mtp/draft_vocab`: the lowest `bpe_base` BPE merge IDs (most frequent
-/// tokens in byte-level BPE) plus the special-token tail `[n_vocab - special_tail, n_vocab)` (e.g., Qwen4's 276 special
-/// tokens at 248044..248319), strictly ascending.
-inline std::vector<int32_t> dflash2_default_bpe_list(int64_t n_vocab, int64_t bpe_base = 40960, int64_t special_tail = 320) {
-    std::vector<int32_t> out;
-    if (n_vocab <= 0) return out;
-    const int64_t lo_end = std::min(bpe_base, n_vocab);
-    const int64_t hi_beg = std::max(lo_end, n_vocab - special_tail);
-    out.reserve((size_t) (lo_end + (n_vocab - hi_beg)));
-    for (int64_t i = 0; i < lo_end; ++i) out.push_back((int32_t) i);
-    for (int64_t i = hi_beg; i < n_vocab; ++i) out.push_back((int32_t) i);
-    return out;
-}
-
 /// The context rows after the listed ones: tokens the list lacks that the conversations used, the oldest replaced
-/// first. The ring is the host's; `stage` copies its rows into a staging buffer the device copies from, and the
+/// first.  The ring is the host's; `stage` copies its rows into a staging buffer the device copies from, and the
 /// staging is not rewritten until `released`, so a prompt noted while a copy is pending cannot change what it reads.
 /// Not locked: the caller serializes.
 class Dflash2CtxRows {
@@ -71,12 +61,14 @@ public:
     static constexpr int64_t kRows = 1024;
     static constexpr int64_t kPromptRows = 768;   ///< the most a prompt takes
 
+    /// The ring positions a staged upload covers (at most two spans: the ring wraps) and the count of notes it reaches.
     struct Upload {
         int64_t first[2] = {0, 0}, n[2] = {0, 0};
         int spans = 0;
         int64_t upto = 0;
     };
 
+    /// A vocabulary of `n_vocab` with the listed `base` ids; every row unused (-1).
     void reset(int64_t n_vocab, const int32_t* base, int64_t n_base) {
         scored_.assign((size_t) n_vocab, 0);
         for (int64_t i = 0; i < n_base; ++i) scored_[(size_t) base[i]] = 1;
@@ -85,6 +77,7 @@ public:
         busy_ = false;
     }
 
+    /// A token the scored rows lack takes the next row, in place of the oldest.
     void note(int32_t t) {
         if (t < 0 || (size_t) t >= scored_.size() || scored_[(size_t) t] != 0) return;
         int32_t& slot = ring_[(size_t) (at_ % kRows)];
@@ -94,25 +87,28 @@ public:
         ++at_;
     }
 
-    template <typename Int>
-    void note_prompt(const Int* ids, int64_t n) {
+    /// A prompt: its latest kPromptRows tokens the rows lack at entry (marked 3 while counted), noted in prompt order;
+    /// no other token takes a row, so a prompt takes at most kPromptRows.
+    void note_prompt(const int32_t* ids, int64_t n) {
         const int64_t nv = (int64_t) scored_.size();
         int64_t from = 0, distinct = 0;
         for (int64_t i = n - 1; i >= 0; --i) {
-            const int64_t t = (int64_t) ids[i];
+            const int32_t t = ids[i];
             if (t < 0 || t >= nv || scored_[(size_t) t] != 0) continue;
             if (distinct == kPromptRows) { from = i + 1; break; }
             scored_[(size_t) t] = 3;
             ++distinct;
         }
         for (int64_t i = from; i < n; ++i) {
-            const int64_t t = (int64_t) ids[i];
+            const int32_t t = ids[i];
             if (t < 0 || t >= nv || scored_[(size_t) t] != 3) continue;
             scored_[(size_t) t] = 0;
-            note((int32_t) t);
+            note(t);
         }
     }
 
+    /// The rows noted since the last upload, copied into `stage` (kRows ids, each at its ring position); nothing while
+    /// the staging is in use.  The staging is then in use until `released`.
     Upload stage(int32_t* stage) {
         Upload u;
         const int64_t n = std::min(at_ - sent_, kRows);
@@ -131,19 +127,21 @@ public:
         busy_ = true;
         return u;
     }
-
+    /// The upload's copies are queued: its rows count as sent.
     void sent(const Upload& u) { sent_ = std::max(sent_, u.upto); }
+    /// The upload's copies have run (or never will): the staging may be rewritten.
     void released() { busy_ = false; }
     bool busy() const { return busy_; }
 
     int32_t row(int64_t i) const { return ring_[(size_t) i]; }
+    /// 0 unscored, 1 listed, 2 in a context row.
     int scored(int32_t t) const { return scored_[(size_t) t]; }
     int64_t noted() const { return at_; }
 
 private:
-    std::vector<uint8_t> scored_;
+    std::vector<uint8_t> scored_;   ///< token id -> 0, 1, 2 (3 only inside note_prompt)
     std::vector<int32_t> ring_;
-    int64_t at_ = 0, sent_ = 0;
+    int64_t at_ = 0, sent_ = 0;     ///< tokens noted, and noted before the last upload
     bool busy_ = false;
 };
 

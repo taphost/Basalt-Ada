@@ -38,7 +38,7 @@ struct Plan {
 /// are resident: below kMinContext or past the native maximum is refused. The caches are elastic (core/elastic_kv.hpp): a session
 /// backs its first kElasticKvBase positions at start, refused when they need more than half the free memory; the rest comes from
 /// the expert tier when a prompt needs it.
-inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes, int sparse_layers, bool fp8 = false, int sessions = 1) {
+inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes, int sparse_layers, bool fp8 = false) {
     Plan p;
     if (native <= 0) native = kLegacyContext;
     if (requested < kMinContext) {
@@ -49,8 +49,7 @@ inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes,
         p.error = "--max-context " + std::to_string(requested) + " is past the model's maximum context of " + std::to_string(native) + " tokens";
         return p;
     }
-    const int64_t kv_base = sessions > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase;
-    const int64_t base = std::min<int64_t>(requested, kv_base);
+    const int64_t base = std::min<int64_t>(requested, core::kElasticKvBase);
     const uint64_t need = context_bytes(base, sparse_layers, fp8);
     if (need > free_bytes / 2) {
         p.error = "--max-context " + std::to_string(requested) + ": the first " + std::to_string(base) + " positions need " +
@@ -61,5 +60,16 @@ inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes,
     p.context = requested;
     return p;
 }
+
+/// The model's own spare (MiB) on top of `kModuleRoom` (512 MiB) when `--vram-reserve-mib` is omitted; a value given is
+/// honoured as it is (program/flag_rules.hpp).
+/// - Single card / peer main card (`cards <= 1`): 1536 MiB, headroom for 41-layer graph capture, `dfly`, and `mmq` prefill
+///   scratch.
+/// - Multi-card layer split (`cards > 1`): 512 MiB per card (+ 512 MiB `kModuleRoom` = 1024 MiB/card, 2048 MiB combined),
+///   since each card runs half the layers and only the head card runs the drafter.
+constexpr int kDefaultSingleCardReserveMib = 1536;
+constexpr int kDefaultSplitCardReserveMib = 512;
+
+inline int default_vram_reserve_mib(int cards) { return cards > 1 ? kDefaultSplitCardReserveMib : kDefaultSingleCardReserveMib; }
 
 }  // namespace basalt::models::hy4flash::ctxp

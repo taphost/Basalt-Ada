@@ -1,4 +1,4 @@
-﻿// include/basalt/kernels/cpu/iq1_avx2.hpp - AVX-2 and AVX-VNNI multi-token dot products for IQ1_S (19) and IQ1_M (29)
+// include/basalt/kernels/cpu/iq1_avx2.hpp - AVX-2 and AVX-VNNI multi-token dot products for IQ1_S (19) and IQ1_M (29)
 // expert rows against Q8_K activations, bit-exact against ggml-cpu's AVX2 vec_dot for every token.
 #pragma once
 

@@ -11,7 +11,6 @@
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/route_lossy.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 
@@ -60,9 +59,13 @@ std::vector<float> fixed_values(size_t n, float scale, uint32_t state) {
     }
     return v;
 }
+// Exact bytes, no slack: a read past the end of a tensor runs into the guard band that
+// `compute-sanitizer --tool memcheck --padding 65536` puts after every allocation, and faults there. The slack
+// this used to add was as wide as one `uint4` load, so it hid exactly the 16-byte over-reads the guard band is
+// there to catch.
 template <class T> T* dev(const std::vector<T>& h) {
     T* p = nullptr;
-    cudaMalloc(&p, h.size() * sizeof(T) + 16);
+    cudaMalloc(&p, h.size() * sizeof(T));
     basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
     return p;
 }
@@ -74,14 +77,14 @@ template <class T> std::vector<T> host(const T* d, size_t n) {
 // Device memory of `n` bytes filled with 0xa5: what a kernel leaves unwritten shows.
 uint8_t* poisoned(size_t n) {
     uint8_t* p = nullptr;
-    cudaMalloc(&p, n + 16);
-    cudaMemset(p, 0xa5, n + 16);
+    cudaMalloc(&p, n);
+    cudaMemset(p, 0xa5, n);
     return p;
 }
 template <class T> T* zeros(size_t n) {
     T* p = nullptr;
-    cudaMalloc(&p, n * sizeof(T) + 16);
-    cudaMemset(p, 0, n * sizeof(T) + 16);
+    cudaMalloc(&p, n * sizeof(T));
+    cudaMemset(p, 0, n * sizeof(T));
     return p;
 }
 
@@ -2387,101 +2390,12 @@ void test_router_select_plan() {
     }
     std::printf("%-34s %s\n", "  logits + select + plan (1..320)", ok ? "bitwise" : "FAIL");
     failures += !ok;
-
-    // ---- --route-tail-skip parity with ~half experts in RAM (0ull) + downstream -1 guards ----
-    std::vector<unsigned long long> ts_tab(NE);
-    for (int e = 0; e < NE; ++e) ts_tab[(size_t) e] = (e % 2 == 0) ? 0ull : (unsigned long long) (0x200000ull + (uint64_t) e * 4096ull);
-    unsigned long long* dt_ts = dev(ts_tab);
-    int32_t* di_base = zeros<int32_t>(RMAX * K);
-    float* dw_base = zeros<float>(RMAX * K);
-    int32_t* vl_ts = dev(std::vector<int32_t>{0});
-    CpuBell* bell_ts = nullptr;
-    CpuBell* bell_ts_d = nullptr;
-    cudaHostAlloc((void**) &bell_ts, sizeof(CpuBell), cudaHostAllocMapped);
-    *bell_ts = CpuBell{};
-    bell_ts->abort = 1u;
-    cudaHostGetDevicePointer((void**) &bell_ts_d, bell_ts, 0);
-    int32_t* ids_m_ts = nullptr;
-    int32_t* ids_m_ts_d = nullptr;
-    cudaHostAlloc((void**) &ids_m_ts, (size_t) RMAX * K * 4, cudaHostAllocMapped);
-    cudaHostGetDevicePointer((void**) &ids_m_ts_d, ids_m_ts, 0);
-    float* cpu_ts = nullptr;
-    float* cpu_ts_d = nullptr;
-    cudaHostAlloc((void**) &cpu_ts, (size_t) RMAX * K * H * 4, cudaHostAllocMapped);
-    std::fill_n(cpu_ts, (size_t) RMAX * K * H, 1.0f);
-    cudaHostGetDevicePointer((void**) &cpu_ts_d, cpu_ts, 0);
-    float* out_ts = zeros<float>(RMAX * K * H);
-    uint32_t* seq_ts = zeros<uint32_t>(2);
-    bool ts_ok = true;
-    for (int R : {1, 2, 4, 16}) {
-        bk::router_logits(dx, dg, R, ra, dlog, nullptr);
-        cudaMemset(tl_ref, 0, NE * 4);
-        cudaMemset(tl_got, 0, NE * 4);
-        router_select_plan(dlog, db, R, K, NE, ra.weight_scale, di_base, dw_base, dt_ts, p_ref, s_ref, ng_ref, dst_ref, tok_ref, nullptr,
-                           tl_ref, rb_ref, rn_ref, 0.08f, 0);
-        router_select_plan(dlog, db, R, K, NE, ra.weight_scale, di_got, dw_got, dt_ts, p_got, s_got, ng_got, dst_got, tok_got, nullptr,
-                           tl_got, rb_got, rn_got, 0.08f, 4);
-        moe_cpu_ring(di_got, R, K, dt_ts, 0, ids_m_ts_d, bell_ts_d, seq_ts, nullptr);
-        moe_cpu_merge(di_got, R, K, dt_ts, cpu_ts_d, out_ts, tl_got, nullptr);
-        heat_fold(di_got, vl_ts, 1, R, R, K, NE, tl_got, nullptr);
-        ts_ok &= cudaDeviceSynchronize() == cudaSuccess;
-
-        auto ref_i = host(di_base, R * K);
-        auto ref_w = host(dw_base, R * K);
-        std::vector<uint8_t> tail((size_t) R * K);
-        for (int i = 0; i < R * K; ++i) tail[(size_t) i] = bk::route_weight_rank(ref_w.data(), i, K) >= 4;
-        for (int i = 0; i < R * K; ++i) {
-            const bool miss = ref_i[(size_t) i] >= 0 && !ts_tab[(size_t) ref_i[(size_t) i]];
-            if (bk::route_tail_drop(ref_i.data(), tail.data(), R * K, i, miss)) {
-                ref_i[(size_t) i] = -1;
-                ref_w[(size_t) i] = 0.0f;
-            }
-        }
-        const int g_r = host(ng_ref, 1)[0], g_g = host(ng_got, 1)[0];
-        const auto sr = host(s_ref, g_r + 2), sg = host(s_got, g_g + 2);
-        const int tot = sr[(size_t) g_r];
-        ts_ok &= g_r == g_g && sr == sg &&
-                 ref_i == host(di_got, R * K) &&
-                 std::memcmp(ref_w.data(), host(dw_got, R * K).data(), (size_t) R * K * 4) == 0 &&
-                 host(p_ref, g_r) == host(p_got, g_g) &&
-                 host(dst_ref, tot) == host(dst_got, tot) &&
-                 host(tok_ref, tot) == host(tok_got, tot);
-    }
-    std::printf("%-34s %s\n", "  router_select_plan tail_skip", ts_ok ? "bitwise" : "FAIL");
-    failures += !ts_ok;
-    cudaFree(dt_ts); cudaFree(di_base); cudaFree(dw_base); cudaFree(vl_ts); cudaFree(out_ts); cudaFree(seq_ts);
-    cudaFreeHost(bell_ts); cudaFreeHost(ids_m_ts); cudaFreeHost(cpu_ts);
     cudaFree(dx); cudaFree(dg); cudaFree(db); cudaFree(dlog); cudaFree(dlog1);
     cudaFree(dw_ref); cudaFree(dw_got); cudaFree(di_ref); cudaFree(di_got);
     cudaFree(dt); cudaFree(p_ref); cudaFree(p_got); cudaFree(rb_ref); cudaFree(rb_got);
     cudaFree(s_ref); cudaFree(s_got); cudaFree(ng_ref); cudaFree(ng_got);
     cudaFree(dst_ref); cudaFree(dst_got); cudaFree(tok_ref); cudaFree(tok_got);
     cudaFree(rn_ref); cudaFree(rn_got); cudaFree(tl_ref); cudaFree(tl_got);
-}
-
-void test_attn_gate_q8_1() {
-    std::printf("attn_gate_q8_1\n");
-    constexpr int kOutCols = kHeads * kHeadDim;
-    constexpr int RMAX = 4;
-    const std::vector<float> a = randn((size_t) RMAX * kOutCols, 2.f), yq = randn((size_t) RMAX * kProjQ, 2.f);
-    float *da = dev(a), *dyq = dev(yq), *dout = zeros<float>((size_t) RMAX * kOutCols);
-    const size_t q8_bytes = bk::native_q8_1_bytes(kOutCols, RMAX);
-    uint8_t *dq_ref = poisoned(q8_bytes), *dq_got = poisoned(q8_bytes);
-    cudaStream_t st = nullptr;
-    cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
-    for (int R : {1, RMAX}) {
-        const size_t rb = bk::native_q8_1_bytes(kOutCols, R);
-        attn_gate(da, dyq, R, dout, st);
-        bk::native_quantize_q8_1(dout, dq_ref, kOutCols, R, st);
-        attn_gate_q8_1(da, dyq, R, dq_got, st);
-        cudaStreamSynchronize(st);
-        const auto h_ref = host(dq_ref, rb), h_got = host(dq_got, rb);
-        char tag[48];
-        std::snprintf(tag, sizeof tag, "  rows=%d vs attn_gate+q8_1", R);
-        same_bits(tag, h_got.data(), h_ref.data(), rb);
-    }
-    cudaStreamDestroy(st);
-    cudaFree(da); cudaFree(dyq); cudaFree(dout); cudaFree(dq_ref); cudaFree(dq_got);
 }
 
 // l2_fill only reads: the range is unchanged, and the sink holds what the CPU predicts from each thread's fold of its
@@ -2644,7 +2558,6 @@ int main(int argc, char** argv) {
     test_batch_window();
     test_attention_window_boundary();
     test_router_select_plan();
-    test_attn_gate_q8_1();
     std::printf("inkling2_kernels_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }

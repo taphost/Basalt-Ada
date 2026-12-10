@@ -21,9 +21,9 @@ int main() {
     check(auto_window_rows(0, 8, 8, false, false, false, 11 * GiB, 18 * GiB, wb) == 8, "solo (batch=0) stays at spec");
     check(auto_window_rows(1, 8, 8, false, false, false, 11 * GiB, 18 * GiB, wb) == 8, "solo (batch=1) stays at spec");
 
-    // Full-resident card: takes full kVerifyMaxT when it fits
-    check(auto_window_rows(32, 8, 8, true, false, false, 25 * GiB, 19 * GiB, wb) == basalt::kernels::kVerifyMaxT,
-          "full-resident card takes kVerifyMaxT rows");
+    // Full-resident card: takes full want when it fits
+    check(auto_window_rows(32, 8, 8, true, false, false, 25 * GiB, 19 * GiB, wb) == 256,
+          "full-resident card takes 256 rows");
     // Borderline full-resident card: never displaces experts to grow past min_floor
     check(auto_window_rows(4, 8, 8, true, false, false, 19 * GiB + 20 * MiB, 19 * GiB, wb) == 8,
           "borderline full-resident keeps min_floor (8) so every expert stays in VRAM");

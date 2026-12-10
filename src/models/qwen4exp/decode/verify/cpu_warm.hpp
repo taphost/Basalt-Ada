@@ -21,14 +21,13 @@ struct CpuWarm {
                               ///< and value i + 16 in its high nibble, each the code plus 8
     std::vector<float> rs;    ///< [n_layers][n_expert][n_embd / 32]
     int n_expert = 0, n_embd = 0, k = 0;
-    std::vector<size_t> layer_bytes;      ///< per-layer blob bytes
-    std::vector<size_t> layer_down_off;   ///< per-layer byte offset where down rows start
+    std::vector<size_t> layer_bytes, layer_down_off;   ///< per-layer blob bytes and where down rows start
     ExpertSource* src = nullptr;
     // the job in flight
     int layer = 0, n_tok = 0;
     const uint8_t* xq = nullptr;                      ///< the ring's q8_1 rows, tokens back to back
     const int32_t* res0 = nullptr, *res1 = nullptr;   ///< the layer's CUDA0 / peer residency (res1 may be null)
-    std::vector<float> logits;                        ///< [kVerifyMaxT][n_expert]
+    std::vector<float> logits;                        ///< [kVerifyDmMaxRows][n_expert]
     alignas(64) std::atomic<int> arrive{0};
     alignas(64) std::atomic<int> ready{0};
     const uint8_t* blob = nullptr;                    ///< the expert to read, or null

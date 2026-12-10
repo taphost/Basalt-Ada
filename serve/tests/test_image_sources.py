@@ -1427,6 +1427,20 @@ class DataUrls(unittest.TestCase):
 
 
 class WaitingImages(ImageServer):
+    def test_image_activity_reports_counts_without_the_source(self):
+        import io
+        output = io.StringIO()
+        messages = [{"role": "user", "content": [{"type": "image", "source": DATA}]}]
+        with contextlib.redirect_stdout(output):
+            self.svc.prepare(messages, None, {})
+        self.assertRegex(output.getvalue(), r"\[server\] images=1 videos=0 image_tokens=2 vision_mode=cpu media_ms=\d+\.\d")
+        self.assertNotIn(DATA, output.getvalue())
+        self.svc.embeddings.path.unlink(missing_ok=True)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.svc.prepare([{"role": "user", "content": "hello"}], None, {})
+        self.assertNotIn("[server] images=", output.getvalue())
+
     def test_a_slot_only_for_pillow(self):
         from serve.engine import vision
         with mock.patch.object(vision, "_decodes", threading.Semaphore(0)):
@@ -1478,30 +1492,6 @@ class WaitingImages(ImageServer):
         self.vision.encode = mock.Mock(side_effect=ValueError("the image could not be read"))
         self.assertEqual(self.post("/v1/chat/completions", openai_body(DATA))[0], 400)
         self.assertEqual(self.svc.images_waiting, 0)
-
-    def test_encoding_updates_status_and_clears_on_finish_or_error(self):
-        self.start()
-        seen_status, seen_metrics = [], []
-        real_encode = self.vision.encode
-
-        def spy_encode(datas):
-            seen_status.append(self.svc.v1_status()["activity"])
-            seen_metrics.append(self.svc.metrics()["live"])
-            return real_encode(datas)
-
-        self.vision.encode = spy_encode
-        self.assertReadIt(self.post("/v1/chat/completions", openai_body(DATA)))
-        self.assertEqual(seen_status[0]["in_flight"], 1)
-        self.assertEqual(seen_status[0]["requests"], 1)
-        self.assertEqual(seen_metrics[0]["state"], "reading")
-        self.assertEqual(seen_metrics[0]["phase"], "encoding images")
-        self.assertEqual(self.svc.v1_status()["activity"]["in_flight"], 0)
-        self.assertIsNone(self.svc.metrics()["live"]["phase"])
-
-        self.vision.encode = mock.Mock(side_effect=ValueError("bad image"))
-        self.assertEqual(self.post("/v1/chat/completions", openai_body(DATA))[0], 400)
-        self.assertEqual(self.svc.v1_status()["activity"]["in_flight"], 0)
-        self.assertIsNone(self.svc.metrics()["live"]["phase"])
 
 
 class Decoder(unittest.TestCase):

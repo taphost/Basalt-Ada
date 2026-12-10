@@ -8,11 +8,6 @@
 // into kLogprobChunk-wide chunks (one block each: max, exp sum, top candidates), then one block per row merges them in
 // chunk order with the sum in double, so a row's values do not depend on the batch width or its place in it.
 //
-// `ids` (optional) maps listed rows: n_vocab then counts the rows of an id list and the likeliest ids come back
-// mapped through it. The picks hold token ids, not columns: [0] is the pick's log probability at the smallest list
-// position holding its id, -inf when the list does not hold it, and [1] stays the row's logsumexp, over the listed
-// rows.
-//
 // `logits` and `scratch` (row_logprobs_scratch_floats) are DEVICE pointers; `picks` and `out` device or mapped host
 // pointers. Two launches on `stream`; capturable.
 #pragma once
@@ -28,7 +23,7 @@
 
 namespace basalt::kernels {
 
-constexpr int kLogprobMaxTop = 20;
+constexpr int kLogprobMaxTop = 64;
 constexpr int kLogprobStride = 2 + 2 * kLogprobMaxTop;
 constexpr int kLogprobChunk = 2048;
 
@@ -38,6 +33,6 @@ inline size_t row_logprobs_scratch_floats(int n_rows, int n_vocab) {
 }
 
 void row_logprobs(const float* logits, int n_rows, int n_vocab, const int32_t* picks, int top, float* out, float* scratch,
-                  void* stream, const int32_t* ids = nullptr);
+                  void* stream);
 
 }  // namespace basalt::kernels

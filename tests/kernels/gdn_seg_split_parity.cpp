@@ -1,7 +1,7 @@
 // tests/kernels/gdn_seg_split_parity.cpp - dec_gdn_gates, then dec_gdn_rec_seg_split (split kernel per segment, then
 // the norm), against dec_gdn_rec_seg (a cluster per head) bitwise: h, gates, betas, the raw qkv channels, y, y16 and the q8_1 rows, over
-// segment mixes up to the batch window's 16 rows, with and without SegDst, both widths and both output gates, and the
-// norm in place (a.o == a.y).  dec_gdn_rec_seg is itself bitwise to dec_gdn_rec per segment (dec_gdn_parity).
+// segment mixes up to the batch window's 16 rows, with and without SegDst, both widths and both output gates, the
+// norm in place (a.o == a.y), and tree segments (a parent per row).  dec_gdn_rec_seg is itself bitwise to dec_gdn_rec per segment (dec_gdn_parity).
 // Exit 77 without a GPU.
 #include "basalt/kernels/gdn_window.hpp"
 
@@ -63,16 +63,23 @@ struct Geo {
     int n_embd, h_k, h_v;
 };
 
-void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, bool in_place) {
+void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, bool in_place, bool tree = false) {
     const int SS = 128, C = 2 * g.h_k * SS + g.h_v * SS, VD = g.h_v * SS, E = g.n_embd;
     int rows = 0, max_n = 0;
     for (int n : seg) { rows += n; max_n = std::max(max_n, n); }
     const size_t sf = (size_t) SS * g.h_v * SS + (size_t) C * 3;
     std::vector<float*> states;
+    std::vector<int32_t*> parents;
     std::vector<SegRow> first;
     for (size_t k = 0, r0 = 0; k < seg.size(); r0 += seg[k++]) {
         states.push_back(up(randn(sf, 0.05f)));
-        first.push_back(SegRow{states.back(), (int32_t) r0, 0, seg[k], seg[k], (int32_t) k, 0});
+        int32_t* par = nullptr;
+        if (tree) {   // node i's parent: one of the nodes before it
+            std::vector<int32_t> p(seg[k]);
+            for (int i = 0; i < seg[k]; ++i) p[i] = i == 0 ? -1 : (int32_t) (rng() % i);
+            parents.push_back(par = up(p));
+        }
+        first.push_back(SegRow{states.back(), (int32_t) r0, 0, seg[k], seg[k], (int32_t) k, 0, par});
     }
     SegRow* d_rows = up(first);
     DecRecArgs a;
@@ -119,38 +126,8 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     for (int p = 0; p < 2; ++p) {
         DecRecArgs b = a;
         b.h = o[p].h; b.gate = o[p].gate; b.beta = o[p].beta; b.y = o[p].y; b.y16 = o[p].y16; b.yq = o[p].yq;
-        if (p == 0) {
-#if !defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 90
-            dec_gdn_rec_seg(b, d_rows, 0, (int) seg.size(), max_n, S0, dd[0]);
-#else
-            // sm_89 has no cluster dec_gdn_rec_seg; compare bitwise against per-segment dec_gdn_rec_split + norm
-            for (size_t k = 0; k < seg.size(); ++k) {
-                const SegRow& r = first[k];
-                DecRecArgs bs = b;
-                const size_t r0 = (size_t) r.row0;
-                bs.state = r.gdn;
-                bs.qkv = a.qkv + r0 * C;
-                bs.x = a.x + r0 * E;
-                bs.z = a.z + r0 * VD;
-                if (use_dst) {
-                    bs.h = dh[0][k].h;
-                    bs.gate = dh[0][k].gate;
-                    bs.beta = dh[0][k].beta;
-                    bs.qkv_out = dh[0][k].qkv;
-                } else {
-                    bs.h = b.h + r0 * C;
-                    bs.gate = b.gate + r0 * g.h_v;
-                    bs.beta = b.beta + r0 * g.h_v;
-                }
-                bs.y = b.y + r0 * VD;
-                bs.o = o[0].o + r0 * VD;
-                bs.y16 = b.y16 + r0 * VD;
-                bs.yq = static_cast<char*>(b.yq) + r0 * (VD / 32) * 36;
-                dec_gdn_rec_split(bs, r.n, S0);
-                dec_gdn_rec_norm(bs, r.n, S0);
-            }
-#endif
-        } else {
+        if (p == 0) dec_gdn_rec_seg(b, d_rows, 0, (int) seg.size(), max_n, S0, dd[0]);
+        else {
             b.o = o[p].o;
             dec_gdn_gates(b, rows, gates, S0);
             dec_gdn_rec_seg_split(b, d_rows, 0, (int) seg.size(), max_n, rows, S0, dd[1], 0, 0, gates);
@@ -168,10 +145,11 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     }
     std::printf("n_embd %d segments", E);
     for (int n : seg) std::printf(" %d", n);
-    std::printf("%s%s%s: %s\n", use_dst ? ", dst" : "", gate == GdnGate::Silu ? ", silu" : "", in_place ? ", in place" : "",
-                ok ? "bitwise" : "FAIL");
+    std::printf("%s%s%s%s: %s\n", use_dst ? ", dst" : "", gate == GdnGate::Silu ? ", silu" : "", in_place ? ", in place" : "",
+                tree ? ", tree" : "", ok ? "bitwise" : "FAIL");
     if (!ok) ++fails;
     for (float* p : states) cudaFree(p);
+    for (int32_t* p : parents) cudaFree(p);
     for (const void* p : {(const void*) d_rows, (const void*) a.qkv, (const void*) a.conv_w, (const void*) a.x, (const void*) a.w_alpha,
                           (const void*) a.w_beta, (const void*) a.dt, (const void*) a.ssm_a, (const void*) a.z, (const void*) a.gamma,
                           (const void*) dd[0], (const void*) dd[1], (const void*) gates})
@@ -182,78 +160,20 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     }
 }
 
-void run_single_in_place(const Geo& g, int n_seg) {
-    const int SS = 128, C = 2 * g.h_k * SS + g.h_v * SS, VD = g.h_v * SS, E = g.n_embd;
-    const size_t sf = (size_t) SS * g.h_v * SS + (size_t) C * 3;
-    std::vector<std::vector<float>> init_s(n_seg);
-    std::vector<float*> st_ref(n_seg), st_ip(n_seg);
-    std::vector<SegRow> rows_ip(n_seg);
-    for (int k = 0; k < n_seg; ++k) {
-        init_s[k] = randn(sf, 0.05f);
-        st_ref[k] = up(init_s[k]);
-        st_ip[k] = up(init_s[k]);
-        rows_ip[k] = SegRow{st_ip[k], k, 0, 1, 1, k, 0};
-    }
-    SegRow* d_rows = up(rows_ip);
-    DecRecArgs a;
-    a.qkv = up(randn((size_t) n_seg * C, 1.f));
-    a.conv_w = up(randn((size_t) C * 4, 0.5f));
-    a.x = up(randn((size_t) n_seg * E, 1.f));
-    a.w_alpha = up(randbf((size_t) g.h_v * E, 0.02f));
-    a.w_beta = up(randbf((size_t) g.h_v * E, 0.02f));
-    a.dt = up(randn(g.h_v, 0.5f));
-    a.ssm_a = up(randn(g.h_v, 0.5f));
-    a.z = up(randn((size_t) n_seg * VD, 1.f));
-    a.gamma = up(randn(SS, 1.f));
-    a.h = (float*) zeros((size_t) n_seg * C * 4);
-    a.gate = (float*) zeros((size_t) n_seg * g.h_v * 4);
-    a.beta = (float*) zeros((size_t) n_seg * g.h_v * 4);
-    a.y = (float*) zeros((size_t) n_seg * VD * 4);
-    a.o = a.y;
-    a.yq = zeros((size_t) n_seg * (VD / 32) * 36);
-    a.C = C; a.n_embd = E; a.h_k = g.h_k; a.h_v = g.h_v; a.eps = 1e-6f;
-    a.single_in_place = true;
-    float* gates = (float*) zeros((size_t) 2 * n_seg * g.h_v * 4);
-    dec_gdn_gates(a, n_seg, gates, S0);
-    dec_gdn_rec_seg_split(a, d_rows, 0, n_seg, 1, n_seg, S0, nullptr, 0, 0, gates);
-    int32_t* d_one = up(std::vector<int32_t>{1});
-    for (int k = 0; k < n_seg; ++k) {
-        GdnCommitLayers c;
-        c.h = a.h + (size_t) k * C; c.qkv = a.qkv + (size_t) k * C;
-        c.gate = a.gate + (size_t) k * g.h_v; c.beta = a.beta + (size_t) k * g.h_v;
-        c.state_stride = sf; c.h_stride = (size_t) n_seg * C; c.gb_stride = (size_t) n_seg * g.h_v;
-        c.C = C; c.h_k = g.h_k; c.h_v = g.h_v; c.n_layers = 1; c.n_keep = d_one;
-        c.state = st_ref[k]; c.conv_only = false;
-        gdn_commit_layers(c, S0, 16, 8);
-        c.state = st_ip[k]; c.conv_only = true;
-        gdn_commit_layers(c, S0, 16, 8);
-    }
-    bool ok = cudaStreamSynchronize(S0) == cudaSuccess;
-    for (int k = 0; k < n_seg; ++k) ok = same("state+conv", st_ref[k], st_ip[k], sf * 4) && ok;
-    std::printf("n_embd %d single_in_place %dx1 vs gdn_commit_layers: %s\n", E, n_seg, ok ? "bitwise" : "FAIL");
-    if (!ok) ++fails;
-    for (int k = 0; k < n_seg; ++k) { cudaFree(st_ref[k]); cudaFree(st_ip[k]); }
-    for (const void* p : {(const void*) d_rows, (const void*) d_one, (const void*) a.qkv, (const void*) a.conv_w,
-                          (const void*) a.x, (const void*) a.w_alpha, (const void*) a.w_beta, (const void*) a.dt,
-                          (const void*) a.ssm_a, (const void*) a.z, (const void*) a.gamma, (const void*) a.h,
-                          (const void*) a.gate, (const void*) a.beta, (const void*) a.y, (const void*) a.yq, (const void*) gates})
-        cudaFree(const_cast<void*>(p));
-}
-
 }  // namespace
 
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
     cudaStreamCreate(&S0);
-    const Geo big{5120, 16, 48}, small{2560, 16, 32}, a3b{2048, 16, 32};
+    const Geo big{5120, 16, 48}, small{2560, 16, 32};
     const std::vector<std::vector<int>> mixes = {{1, 1}, {5, 3}, {8, 8}, {2, 14}, {16}, {4, 4, 4}, {9, 7}};
-    for (const Geo& g : {big, small, a3b})
+    for (const Geo& g : {big, small})
         for (const auto& m : mixes) run(g, m, false, GdnGate::Sigmoid, false);
     for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true);
     run(small, {6, 3}, true, GdnGate::Sigmoid, true);
-    run(a3b, {1, 1, 1, 1, 1, 1, 1, 1}, false, GdnGate::Sigmoid, true);
-    run_single_in_place(a3b, 8);
+    for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true, true);
+    run(small, {8, 5, 3}, false, GdnGate::Sigmoid, false, true);
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

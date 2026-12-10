@@ -1,4 +1,4 @@
-﻿// src/kernels/cpu/iq1_avx2.cpp - AVX-2 multi-token dot products for IQ1_S (19) and IQ1_M (29) expert rows
+// src/kernels/cpu/iq1_avx2.cpp - AVX-2 multi-token dot products for IQ1_S (19) and IQ1_M (29) expert rows
 // (iq1_avx2_rows.inc) and runtime dispatch to the AVX-VNNI + BMI2 build when cpu_avxvnni_ok().
 #include "basalt/kernels/cpu/iq1_avx2.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"

@@ -376,7 +376,7 @@ private:
             uint64_t total = 1;
             if (!no_max && max_t > 0) total = max_t;
             else if (min_t > 0) total = min_t;
-            if (total > kMaxRepetition / (std::max<uint64_t>)(1, n_prev))
+            if (total > 1 && total > kMaxRepetition / (std::max<uint64_t>)(1, n_prev))
                 throw std::runtime_error("repetition is too large");
             if (min_t == 0) {
                 rule.resize(last_start);
@@ -396,7 +396,7 @@ private:
                 last_rec = rec_id;
             }
             if (n_opt > 0) rule.push_back({ElemType::RuleRef, last_rec});
-            n_prev *= total;
+            n_prev = (total > 0 && n_prev > kMaxRepetition / total) ? kMaxRepetition : (n_prev * total);
         };
 
         while (*pos) {
@@ -676,6 +676,7 @@ struct GrammarState::Arena {
         sets.emplace_back();
         set_flags.push_back(0);
         if (max_flat_sets > 0) set_trans.assign(n_cls, 0);
+        masks.reserve(kMaskCache);
     }
 
     const Element& el(uint32_t i) const { return g->elements()[i]; }
@@ -1455,6 +1456,15 @@ void GrammarState::walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std:
     u_stk[0] = u;
     const uint32_t n_cls = a.n_cls;
     const size_t max_flat = a.max_flat_sets;
+    const bool wide_uniform = g.wide_uniform();
+    const uint32_t wide_cls = g.wide_base();
+    auto step_cls_fast = [&](int32_t s, uint32_t cls) -> int32_t {
+        if ((size_t) s < max_flat) {
+            const int32_t cached = a.set_trans[(size_t) s * n_cls + cls];
+            if (cached >= 0) return cached;
+        }
+        return a.set_step_cls(s, cls);
+    };
     uint32_t* out_data = out.data();
     for (uint32_t i = 1; i < n_nodes;) {
         const Vocab::Node& nd = nodes[i];
@@ -1464,16 +1474,39 @@ void GrammarState::walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std:
         Utf8 nu = u_stk[d - 1];
         int32_t next_set = parent_set;
         if (nu.n_remain == 0 && b < 0x80) {
-            const uint32_t cls = ascii_cls[b];
-            if ((size_t) parent_set < max_flat) {
-                next_set = a.set_trans[(size_t) parent_set * n_cls + cls];
-                if (next_set < 0) next_set = a.set_step_cls(parent_set, cls);
-            } else {
-                next_set = a.set_step_cls(parent_set, cls);
-            }
+            next_set = step_cls_fast(parent_set, ascii_cls[b]);
             if (next_set == 0) {
                 i = nd.skip;
                 continue;
+            }
+        } else if (wide_uniform) {
+            if (nu.n_remain == 0) {
+                if (b < 0xC2 || b > 0xF4 || step_cls_fast(parent_set, wide_cls) == 0) {
+                    i = nd.skip;
+                    continue;
+                }
+                if (b <= 0xDF) nu = {(uint32_t) (b & 0x1F), 1};
+                else if (b <= 0xEF) nu = {(uint32_t) (b & 0x0F), 2};
+                else nu = {(uint32_t) (b & 0x07), 3};
+            } else {
+                if ((b & 0xC0) != 0x80) { i = nd.skip; continue; }
+                if (nu.n_remain == 2 && ((nu.value == 0 && b < 0xA0) || (nu.value == 0x0D && b >= 0xA0))) {
+                    i = nd.skip;
+                    continue;
+                }
+                if (nu.n_remain == 3 && ((nu.value == 0 && b < 0x90) || (nu.value == 4 && b >= 0x90))) {
+                    i = nd.skip;
+                    continue;
+                }
+                nu.value = (nu.value << 6) | (b & 0x3F);
+                if (--nu.n_remain == 0) {
+                    if (nu.value > 0x10FFFF || (nu.value >= 0xD800 && nu.value <= 0xDFFF)) { i = nd.skip; continue; }
+                    next_set = step_cls_fast(parent_set, wide_cls);
+                    if (next_set == 0) { i = nd.skip; continue; }
+                } else if (step_cls_fast(parent_set, wide_cls) == 0) {
+                    i = nd.skip;
+                    continue;
+                }
             }
         } else {
             uint32_t cp = 0;
@@ -1485,6 +1518,14 @@ void GrammarState::walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std:
                 else { i = nd.skip; continue; }
             } else {
                 if ((b & 0xC0) != 0x80) { i = nd.skip; continue; }
+                if (nu.n_remain == 2 && ((nu.value == 0 && b < 0xA0) || (nu.value == 0x0D && b >= 0xA0))) {
+                    i = nd.skip;
+                    continue;
+                }
+                if (nu.n_remain == 3 && ((nu.value == 0 && b < 0x90) || (nu.value == 4 && b >= 0x90))) {
+                    i = nd.skip;
+                    continue;
+                }
                 nu.value = (nu.value << 6) | (b & 0x3F);
                 if (--nu.n_remain == 0) {
                     cp = nu.value;
@@ -1493,7 +1534,7 @@ void GrammarState::walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std:
                 }
             }
             if (complete) {
-                next_set = a.set_step_cls(parent_set, g.char_class(cp));
+                next_set = step_cls_fast(parent_set, g.char_class(cp));
                 if (next_set == 0) { i = nd.skip; continue; }
             } else if (!a.partial_ok_set(parent_set, nu.value, nu.n_remain)) {
                 i = nd.skip;
@@ -1514,6 +1555,68 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
     if (!active_ || !g_) {
         scratch.assign(n_words, ~0u);
         if ((n & 31u) != 0u) scratch.back() &= (1u << (unsigned) (n & 31u)) - 1u;
+        if (!g_ || !triggers_.lazy()) return scratch.data();
+        for (int32_t t : triggers_.tokens) {
+            if (t < 0 || (size_t) t >= n) continue;
+            int32_t st = root_set();
+            Utf8 u;
+            if (!advance(st, u, vocab.bytes(t), t))
+                scratch[(size_t) t >> 5] &= ~(1u << ((uint32_t) t & 31u));
+        }
+        const bool has_words = std::any_of(triggers_.words.begin(), triggers_.words.end(),
+                                           [](const std::string& w) { return !w.empty(); });
+        if (!has_words && !patterns_) return scratch.data();
+        std::string buf = tail_;
+        const size_t prev_tail = buf.size();
+        for (size_t id = 0; id < n; ++id) {
+            if (((scratch[id >> 5] >> (unsigned) (id & 31u)) & 1u) == 0u) continue;
+            if (!triggers_.tokens.empty() &&
+                std::find(triggers_.tokens.begin(), triggers_.tokens.end(), (int32_t) id) != triggers_.tokens.end())
+                continue;
+            const std::string& b = vocab.bytes((int32_t) id);
+            if (b.empty()) continue;
+            buf.resize(prev_tail);
+            buf.append(b.data(), b.size());
+            size_t from = std::string::npos;
+            for (const std::string& w : triggers_.words) {
+                if (w.empty()) continue;
+                const size_t lo = prev_tail >= w.size() ? prev_tail - w.size() + 1 : 0;
+                const size_t p = buf.find(w, lo);
+                if (p != std::string::npos) from = (std::min)(from, p);
+            }
+            if (patterns_) {
+                for (size_t i = 0; i < patterns_->src.size(); ++i) {
+                    const size_t mb = patterns_->max_bytes[i];
+                    const size_t lo = mb > 0 && prev_tail >= mb - 1 ? prev_tail - (mb - 1) : 0;
+                    const size_t p = patterns_->find(i, buf, lo);
+                    if (p != std::string::npos) {
+                        from = (std::min)(from, p);
+                        break;
+                    }
+                }
+            }
+            if (from == std::string::npos) continue;
+            int32_t st = root_set();
+            Utf8 u;
+            bool ok = true;
+            if (patterns_) {
+                for (const Piece& pc : pieces_) {
+                    if (pc.end <= from) continue;
+                    const size_t beg = (std::max)(pc.begin, from);
+                    if (!advance(st, u, std::string_view(buf).substr(beg, pc.end - beg), pc.token)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    const size_t beg = (std::max)(prev_tail, from);
+                    if (!advance(st, u, std::string_view(buf).substr(beg, buf.size() - beg), (int32_t) id)) ok = false;
+                }
+            } else if (!advance(st, u, std::string_view(buf).substr(from), -1)) {
+                ok = false;
+            }
+            if (!ok) scratch[id >> 5] &= ~(1u << (unsigned) (id & 31u));
+        }
         return scratch.data();
     }
     Arena& a = *arena_;

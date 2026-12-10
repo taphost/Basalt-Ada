@@ -73,9 +73,11 @@ basalt::model::Result QfnEngine::probe_env(basalt::program::ProbeEnv& penv) {
 
 bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     // Every peer card's tier goes too.  SLEEP then drops the RAM copy's registration with the driver (a process
-    // checkpoint would map the copy into every context again on restore); WAKE registers it again while
-    // all caches refill from the ranges already back.  A tier or a registration that cannot come back
-    // fails WAKE: the server then starts the engine again.
+    // checkpoint would map the copy into every context again on restore), once every card is idle: nothing queued
+    // may still read the copy, and an error a card holds fails the SLEEP here instead of the WAKE after it.  WAKE
+    // registers the copy again while all caches refill from the ranges already back.  A tier or a registration
+    // that cannot come back fails WAKE: the server then starts the engine again.
+    if (!finish_loan_return(true, verr)) return false;
     std::string reply, uerr;
     const auto tp = Clock::now();
     const bool repin = !down && src.complement_unpinned();
@@ -98,7 +100,7 @@ bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
         basalt::log::info("basalt serve", "WAKE: the RAM copy registered again beside the caches' refill "
                           "in %.0f ms", std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
-    if (down && verr.empty() && src.complement_ready()) {
+    if (down && verr.empty() && cards_idle("SLEEP", verr) && src.complement_ready()) {
         const auto tu = Clock::now();
         if (src.unpin_complement(uerr))
             basalt::log::info("basalt serve", "SLEEP: the RAM copy's registration dropped in %.0f ms",
@@ -149,13 +151,14 @@ QfnEngine::~QfnEngine() {
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
         if (xq_pin != nullptr) { cudaFreeHost(xq_pin); xq_pin = nullptr; }
-        if (adapt_bounce != nullptr) { cudaFreeHost(adapt_bounce); adapt_bounce = nullptr; }
+        if (adapt_bounce != nullptr) { cudaFreeHost(adapt_bounce); adapt_bounce = nullptr; adapt_bounce_cap = 0; }
         if (pair_snap != nullptr) { cudaFree(pair_snap); pair_snap = nullptr; }
     }
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);
         (void) cudaDeviceSynchronize();
     }
+    if (rows_host_ != nullptr) cudaFreeHost(rows_host_);   // after the streams: the copy into it is synchronous, but no stream may still read it
     for (PfPart& p : pf_parts) {   // a read beside the decoding slots that ended with its own memory still held
         if (p.own == nullptr) continue;
         const basalt::core::OnDevice on(p.dev);
@@ -225,12 +228,13 @@ std::string QfnEngine::info_words() {
                   // the experts held in RAM: the pinned copy, or the arena of all of them; none when the file's pages are read
                   (long long) ((srcp == &src ? (src.complement_ready() ? src.resident_bytes() : 0)
                                              : basalt::kernels::cpu::expert_layout().total) >> 20));
-    return line;
+    return line + kv_room_info;
 }
 
 // The engine's start: what loaded stays where it is; the verifier, the prompt path, the tiers and the slots' sessions are made
 // here, and the shared server takes over (it says READY once the sessions are prepared).
 int QfnEngine::init() {
+    (void) home_dev();   // capture CUDA0 here, on the engine's own thread, before a stage's OnDevice can make the first call
     if (const int code = init_prompt()) return code;
     if (const int code = init_verify()) return code;
     if (const int code = init_tiers()) return code;

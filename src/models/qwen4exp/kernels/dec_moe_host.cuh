@@ -34,8 +34,9 @@ bool dec_moe_glue_ok(const NativeExpertLayout& L) {
 #undef DM_OK
         default: break;
     }
-    const bool t1 = L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 14;   // gate/up without gu2 row pairs: dm_glue_gu1_kernel
-    return (tg || t1) && td && (t1 || gu2_usable(L)) && (L.n_ff == 640 || L.n_ff == 512) && native_grouped_gu2() >= 2 && !iq_old_kernels() && !native_grouped_v1() &&
+    const bool t1 = L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 13 || L.gu_type == 14;   // gate/up without gu2 row pairs: dm_glue_gu1_kernel
+    const bool width = L.n_ff == 640 || (L.n_ff == 512 && L.n_embd == 2048 && L.gu_type == 40 && L.d_type == 40 && L.up_type == L.gu_type);
+    return (tg || t1) && td && (t1 || gu2_usable(L)) && width && native_grouped_gu2() >= 2 && !iq_old_kernels() && !native_grouped_v1() &&
            native_expert_phase() == 0;
 }
 
@@ -53,7 +54,7 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     float* up = (float*) ((uint8_t*) scratch + fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const int gy = g_dec_gy > 0 ? std::min(cap, g_dec_gy) : cap;
-    const int ir = (L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 14) ? GU_ROWS : GU2_ROWS;   // rows an item: dm_glue_gu1_kernel's, dm_glue_gu_kernel's
+    const int ir = (L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 13 || L.gu_type == 14) ? GU_ROWS : GU2_ROWS;   // rows an item: dm_glue_gu1_kernel's, dm_glue_gu_kernel's
     const int items = (int) ((2 * L.n_ff + ir - 1) / ir) * cap;
     auto go = [&](auto kernel, int resident) {
         const int nb = std::max(1, std::min(items, resident)) + (a.ring_on ? 1 : 0);
@@ -70,7 +71,6 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     switch (L.gu_type) {
         case 8:  go(dm_glue_gu1_kernel<8>, dm_glue1_blocks<8>()); break;
         case 40: go(dm_glue_gu1_kernel<40>, dm_glue1_blocks<40>()); break;
-        case 12: go(dm_glue_gu1_kernel<12>, dm_glue1_blocks<12>()); break;
         case 13: go(dm_glue_gu1_kernel<13>, dm_glue1_blocks<13>()); break;
         case 14: go(dm_glue_gu1_kernel<14>, dm_glue1_blocks<14>()); break;
         case 16: go(dm_glue_gu_kernel<16>, dm_glue_blocks<16>()); break;
@@ -240,7 +240,7 @@ std::string dec_moe_peer_diag(const uint32_t* d) {
     return b;
 }
 
-bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) {
+bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type, bool peer) {
     if (up_type >= 0 && up_type != gu_type) {
         bool mix = false;
         switch ((gu_type * 100 + up_type) * 100 + d_type) {
@@ -271,7 +271,21 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 #undef DM_PAIR_OK
         default: break;
     }
-    return pair && gu && d && (n_ff == 640 || n_ff == 512) && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
+    // the peer's persistent kernel takes experts up to 640 wide in 32-value steps (s_hq holds 20 blocks an entry;
+    // dm_down_item runs widths other than 640 a warp a row); CUDA0's own share
+    // runs the grouped kernels, which take the widths native_expert_supported names
+    const bool width = peer ? n_ff == 640 || (n_ff < 640 && n_ff % 32 == 0 && native_expert_supported(gu_type, d_type, n_embd, n_ff))
+                            : native_expert_supported(gu_type, d_type, n_embd, n_ff);
+    return pair && gu && d && width && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
+}
+
+bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {
+    if (dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type, has_peer)) return true;
+    // MXFP8 at 2048 x 512: CUDA0 runs its groups on the tensor-core tiles (kernels/moe_ffn.hpp), the CPU on its rows; no
+    // peer kernel reads it
+    if (!has_peer && f.gu_type == 46 && f.up_type == 46 && f.d_type == 46 && f.n_embd == 2048 && f.n_ff == 512) return true;
+    // float-row layers: qfn_run's start check (exl3_expert_supported) has already required the grouped kernels to cover them
+    return !has_peer && f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % kDmThreads == 0;
 }
 
 static const void* dm_peer_fn(bool q2, bool mix = false) {
@@ -355,26 +369,6 @@ bool dec_moe_zero_words(unsigned int* p, int n, void* stream) {
     return true;
 }
 
-// cooperative: the grid is resident at once (the down items wait on other blocks' gate/up items)
-template<typename F>
-void dm_vram_launch(F kernel, int blocks, void* stream, const DmPlan* plan, const block_q8_1* xq, NativeExpertLayout L,
-                    float* gate, float* up, float* out, unsigned int* sync) {
-    cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = dim3((unsigned) blocks);
-    cfg.blockDim = dim3(kDmThreads);
-    cfg.stream = (cudaStream_t) stream;
-    cudaLaunchAttribute at[1];
-    at[0].id = cudaLaunchAttributeCooperative;
-    at[0].val.cooperative = 1;
-    cfg.attrs = at;
-    cfg.numAttrs = 1;
-    const cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, plan, xq, L, gate, up, out, sync);
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "dec_moe_vram: %s", cudaGetErrorString(e));
-        std::exit(1);
-    }
-}
-
 size_t dec_moe_vram_scratch_bytes(int n_ff) {
     return (size_t) kDmCap * n_ff * 2 * sizeof(float) + (size_t) kDmCap * (n_ff / 32) * sizeof(block_q8_1) + 256;
 }
@@ -428,16 +422,7 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
             basalt::log::error("basalt", "dec_moe_vram: the TMA kernel does not take formats %d / %d", L.gu_type, L.d_type);
             std::exit(1);
         }
-        switch (L.gu_type * 100 + L.d_type) {
-#define DM_T(TG, TD) case TG * 100 + TD: \
-            blocks = dm_vram_tma_blocks<TG, TD>(); \
-            if (blocks > 0) dm_vram_launch(dm_vram_tma_kernel<TG, TD>, blocks, stream, plan, (const block_q8_1*) xq, L, \
-                                           gate, up, out, sync); \
-            break;
-            DM_PAIRS(DM_T)
-#undef DM_T
-            default: break;
-        }
+        blocks = dm_vram_pair_launch(L, true, plan, (const block_q8_1*) xq, gate, up, out, sync, stream);
         if (blocks <= 0) {
             basalt::log::error("basalt", "dec_moe_vram: formats %d / %d", L.gu_type, L.d_type);
             std::exit(1);
@@ -447,16 +432,7 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
     }
 #endif  // the TMA path
     if (kind == 1) { basalt::log::error("basalt", "dec_moe_vram: the TMA path is not built for this device"); std::exit(1); }
-    switch (L.gu_type * 100 + L.d_type) {
-#define DM_V(TG, TD) case TG * 100 + TD: \
-        blocks = dm_vram_blocks<TG, TD>(); \
-        if (blocks > 0) dm_vram_launch(dm_vram_kernel<TG, TD>, blocks, stream, plan, (const block_q8_1*) xq, L, gate, \
-                                       up, out, sync); \
-        break;
-        DM_PAIRS(DM_V)
-#undef DM_V
-        default: break;
-    }
+    blocks = dm_vram_pair_launch(L, false, plan, (const block_q8_1*) xq, gate, up, out, sync, stream);
     if (blocks <= 0) {
         basalt::log::error("basalt", "dec_moe_vram: formats %d / %d", L.gu_type, L.d_type);
         std::exit(1);

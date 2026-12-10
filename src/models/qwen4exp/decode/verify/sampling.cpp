@@ -48,7 +48,8 @@ int Verifier::head_keep() const {
     if (hist_d_ != nullptr && sampling_.penalty_last_n > 0 &&
         (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f || sampling_.penalty_present != 0.0f))
         return 0;
-    if (sampling_.greedy || sampling_.temperature <= 0.0f) return 1;
+    if (phase_.active() ? sampling_.think_temperature <= 0.0f : (sampling_.greedy || sampling_.temperature <= 0.0f))
+        return 1;
     const int n = sampler_list_len(sampling_.top_k, (int) n_vocab_);
     return n <= kQ80pKeepMax ? n : 0;
 }
@@ -145,12 +146,9 @@ bool Verifier::resample_row(int t, int64_t pos0, const uint32_t* allow_mask, siz
         sp.counter = (uint64_t) pos0 + (uint64_t) t;
         if (hist_d_ != nullptr) { hist = hist_d_ + (size_t) t * (size_t) hist_len_; hist_n = (int) hist_len_; }
     }
+    sp.allow_mask = allow_mask != nullptr ? row_mask_device_ : nullptr;
     sp.n_drawn = 0;
     sp.drafts = nullptr;
-    sp.q_ids = nullptr;
-    sp.q_p = nullptr;
-    sp.q_n = 0;
-    sp.allow_mask = allow_mask != nullptr ? row_mask_device_ : nullptr;
     if (bias != nullptr) sp.logit_bias = row_bias_device_;
     basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hist_n, sp,
                   m_out_, cs_);
@@ -159,12 +157,12 @@ bool Verifier::resample_row(int t, int64_t pos0, const uint32_t* allow_mask, siz
     return true;
 }
 
-bool Verifier::row_logprobs(int t0, int n, const int32_t* picks, int top, float* host, bool /*bounded*/) {
+bool Verifier::row_logprobs(int t0, int n, const int32_t* picks, int top, float* host, bool bounded) {
     using basalt::kernels::kLogprobStride;
-    if (next_ != nullptr) return next_->row_logprobs(t0, n, picks, top, host);   // a layer split: the head is on the last stage
+    if (next_ != nullptr) return next_->row_logprobs(t0, n, picks, top, host, bounded);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || picks == nullptr || t0 < 0 || n <= 0 || n_vocab_ <= 0) return false;
     const OnDevice on_device(device_);
-    if (head_screened_ && !head_exact_again()) return false;
+    if (head_screened_ && !bounded && !head_exact_again()) return false;
     if (lp_cap_ < (size_t) n) {
         if (lp_buf_ != nullptr) cudaFree(lp_buf_);
         lp_buf_ = nullptr;
@@ -185,6 +183,7 @@ bool Verifier::row_logprobs(int t0, int n, const int32_t* picks, int top, float*
 bool Verifier::copy_logits(int t, float* host) const {
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
+    const OnDevice on_device(device_);
     if (head_screened_ && (!head_exact_again() || cudaStreamSynchronize(cs_) != cudaSuccess)) return false;
     return basalt::core::device_copy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                       cudaMemcpyDeviceToHost) == cudaSuccess;

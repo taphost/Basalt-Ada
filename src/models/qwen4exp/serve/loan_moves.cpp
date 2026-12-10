@@ -3,7 +3,6 @@
 #include "loan_moves.hpp"
 
 #include <algorithm>
-#include <climits>
 
 namespace basalt::models::qwen4exp::serve {
 

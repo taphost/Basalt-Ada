@@ -1,7 +1,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "../meta.hpp"
+#include "models/qwen4exp/meta.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -14,19 +14,31 @@ int model(Context& context) {
     auto& err = *context.err;
 
     basalt::core::LoadProgress::planning();
-    basalt::core::ModelGeometry g;   // populated from the model file below
+    basalt::core::ModelGeometry g;   // the model file's metadata sets it below
     int64_t K = 10;
+    // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
+    // and `session_init` below builds the rope table from it and captures the kernels reading its constants
+    // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats
+    // scanning gigabytes of shards first (precedence: basalt/model/rope_flags.hpp).
     {
         basalt::model::RopeKeys keys;   // the model file's rope keys, when it carries any
         {
+            // the model file is the authority on its own MoE shape (a pruned variant has fewer experts);
+            // everything else in the geometry is unchanged
             try {
                 basalt::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
-                g = geometry_from_gguf(model_gguf);
+                const std::string refused = geometry_from_meta(model_gguf, g);
+                if (!refused.empty()) {
+                    basalt::log::error("basalt generate", "%s: %s", o.model.c_str(), refused.c_str());
+                    return 1;
+                }
+                select_shape(g);
+                g.native_dense = o.native_dense;
+                g.hc_bf16 = o.hc_bf16;
                 K = g.n_expert_used;
-                basalt::core::set_active_geometry(g);
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {
-                basalt::log::error("basalt generate", "reading the model's geometry from %s: %s",
+                basalt::log::error("basalt generate", "reading the model's expert shape from %s: %s",
                              o.model.c_str(), e.what());
                 return 1;
             }
@@ -64,9 +76,9 @@ int model(Context& context) {
             return fatal_start_error(err);
         }
         basalt::core::set_native_embed(&native_embed);
-        basalt::log::info("basalt generate", "%s experts (largest blob %.2f MB), token embedding "
+        basalt::log::info("basalt generate", "%s %s (largest blob %.2f MB), token embedding "
                              "%s in mapped host memory (%.0f MiB, %.1f s), its first %lld rows in VRAM (%.1f MiB)",
-                     o.model.c_str(), (double) basalt::kernels::cpu::expert_layout().max_blob / 1e6,
+                     o.model.c_str(), g.dense() ? "dense, no experts" : "experts", (double) basalt::kernels::cpu::expert_layout().max_blob / 1e6,
                      basalt::ggml_type_name((uint32_t) native_embed.type()), (double) native_embed.bytes() / 1048576.0,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count(),
                      (long long) native_embed.hot_rows(), (double) native_embed.hot_bytes() / 1048576.0);
@@ -77,6 +89,12 @@ int model(Context& context) {
         if (!basalt::core::NativeDense::served_names(o.native_shards, true, skip, err)) {
             return fatal_start_error(err);
         }
+        // the projections the pack holds as int8 copies are served from those (meta.dense_i8; an int8-only pack has
+        // no GGUF blocks for them)
+        if (const basalt::core::Json* di = context.model_file->meta().get("dense_i8"))
+            if (const basalt::core::Json* t = di->get("tensors"))
+                for (const auto& kv : t->members)
+                    if (basalt::core::NativeDense::projection_name(kv.first)) skip.insert(kv.first);
         skip.insert("output.weight");
         // a PLE key the dense index holds in BF16 stays in the arena
         if (!basalt::core::NativeDense::keep_unquantized_ple_key(pack_files, skip, err)) {
@@ -86,7 +104,7 @@ int model(Context& context) {
     }
     std::vector<std::pair<int32_t, int32_t>> profile;
     double peer_hot_share = 0;   // the peer's share of the hot pairs the profile was reordered for (0: none)
-    {
+    if (!o.expert_profile.empty()) {
         int64_t pslots = 0;
         // --expert-profile-save's file from an earlier run of this model: the start places what that run's adaptive
         // tier learned instead of the model's profile (the same format; another model's file is refused by its shape)
@@ -100,24 +118,15 @@ int model(Context& context) {
                     learned = true;
                     o.expert_profile = o.expert_profile_save;
                 } else {
-                    basalt::log::warn("basalt generate", "%s not used (%s): falling back to %s",
-                                      o.expert_profile_save.c_str(), perr.c_str(),
-                                      o.expert_profile.empty() ? "uniform initial placement" : "the engine's profile");
+                    basalt::log::warn("basalt generate", "%s not used (%s): the engine's profile instead",
+                                      o.expert_profile_save.c_str(), perr.c_str());
                     profile.clear();
                 }
             }
         }
-        if (!learned && !o.expert_profile.empty()) {
-            if (!basalt::core::read_expert_profile(basalt::core::FileRange(o.expert_profile), g.n_layers,
-                                                   g.n_expert, profile, pslots, err)) {
-                return fatal_start_error(err);
-            }
-        } else if (!learned) {
-            profile.reserve((size_t) (g.n_layers * g.n_expert));
-            for (int64_t e = 0; e < g.n_expert; ++e)
-                for (int64_t l = 0; l < g.n_layers; ++l)
-                    profile.emplace_back((int32_t) l, (int32_t) e);
-            pslots = (int64_t) profile.size();
+        if (!learned && !basalt::core::read_expert_profile(basalt::core::FileRange(o.expert_profile), g.n_layers,
+                                                           g.n_expert, profile, pslots, err)) {
+            return fatal_start_error(err);
         }
         // An explicit number truncates the ranked list ("what would 2,000 slots give" without rebuilding the file).
         // `--expert-cache 0` means auto: the profile ranks every pair.
@@ -133,12 +142,8 @@ int model(Context& context) {
                 basalt::log::info("basalt generate", "peer hot share %.2f (gpu-share): %zu of the first %zu ranked pairs moved "
                                      "behind rank %zu (the peer's)", peer_hot_share, n_moved, at, fill);
         }
-        if (!o.expert_profile.empty())
-            basalt::log::info("basalt generate", "profile %s: %zu ranked pairs, built for %lld slots",
-                         o.expert_profile.c_str(), profile.size(), (long long) pslots);
-        else
-            basalt::log::info("basalt generate", "uniform initial profile: %zu pairs (round-robin across %lld layers)",
-                         profile.size(), (long long) g.n_layers);
+        basalt::log::info("basalt generate", "profile %s: %zu ranked pairs, built for %lld slots",
+                     o.expert_profile.c_str(), profile.size(), (long long) pslots);
     }
     // the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only CUDA0's pairs
     // in `profile` below).  Empty without --expert-profile-save.

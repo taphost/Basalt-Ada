@@ -1,15 +1,23 @@
-"""A call tag the model writes inside its thinking is a call: it ends the thinking, and the text after it up to the
-thinking's end tag is still thinking. A tag the thinking only mentions, mid-line, in code, or with no name behind it,
-is text the model writes about."""
+"""A `<tool_call>` the model writes inside its thinking is a call.
+
+The turn's format puts the calls at the end of the turn and a thinking model may write one before closing it. The
+call ends the thinking, so the reply needs no second pass to close it (a pass that injects `</think>` and lets the
+model write the call again: the agent then saw the call as thinking text and made the call twice).
+"""
+from __future__ import annotations
+
+import threading
 import unittest
+from pathlib import Path
 
-from serve.frontend import CALL_END, CALL_START, FUNC_END, FUNC_START, OutputParser, PARAM_END, PARAM_START, THINK_END
+from serve.engine.mock import MockEngine
+from serve.frontend import CALL_END, CALL_START, ChatTemplate, OutputParser
+from serve.service import Service
+from serve.util.text import ByteTokenizer
 
+ROOT = Path(__file__).resolve().parents[2]
 TOOLS = [{"name": "bash", "parameters": {"properties": {"command": {"type": "string"}}}}]
-# Tags are assembled from the module's own constants: a complete tag written out here would be parsed as a nested
-# tool call by the harness that runs this file, and it would corrupt the file.
-CALL = (CALL_START + "\n" + FUNC_START + "bash>\n" + PARAM_START + "command>\nls -la\n" + PARAM_END
-        + "\n" + FUNC_END + "\n" + CALL_END)
+CALL = f"{CALL_START}\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n{CALL_END}"
 WIDTHS = (1, 2, 3, 7, 100_000)
 
 
@@ -43,9 +51,8 @@ class CallInsideTheThinking(unittest.TestCase):
                     self.assertEqual(p.state, "content")
 
     def test_the_thinking_after_the_call_is_thinking(self):
-        # the model goes on thinking after its call: up to its think-end tag that is reasoning, and that tag is
-        # the thinking's end, not the answer's
-        text = "plan\n" + CALL + "\nmore\n" + THINK_END + "\n\nanswer"
+        # the model goes on thinking after its call: up to its </think> that is reasoning, and the tag is not the answer's
+        text = "plan\n" + CALL + "\nmore\n</think>\n\nanswer"
         for stream_tools in (False, True):
             for width in WIDTHS:
                 with self.subTest(stream_tools=stream_tools, width=width):
@@ -63,64 +70,87 @@ class CallInsideTheThinking(unittest.TestCase):
                 self.assertEqual(joined(evs, "reasoning"), "plan\n")
 
     def test_a_quoted_call_in_a_fence_stays_thinking(self):
-        text = ("the format is:\n\n```\n" + CALL + "\n```\n\nthat is how I call it\n" + THINK_END + "\n\n" + CALL)
+        text = ("the format is:\n\n```\n" + CALL + "\n```\n\nthat is how I call it\n</think>\n\n" + CALL)
         for width in WIDTHS:
             with self.subTest(width=width):
                 _, evs = parse(text, width)
                 self.assertEqual([c.name for c in calls(evs)], ["bash"])     # only the real one
                 self.assertIn(CALL_START, joined(evs, "reasoning"))
-                self.assertEqual(joined(evs, "reasoning"), text[:text.index(THINK_END)])
+                self.assertEqual(joined(evs, "reasoning"), text[:text.index("</think>")])
 
     def test_a_quoted_call_in_an_inline_span_stays_thinking(self):
-        text = ("a call starts with `" + CALL_START + "\n" + FUNC_START + "write>\n" + PARAM_START
-                + "path>\nfile.txt\n" + PARAM_END + "\n" + PARAM_START + "content>\nand a name\n" + THINK_END
-                + "\n\nanswer")
+        text = "a call starts with `<tool_call>` and a name\n</think>\n\nanswer"
         for width in WIDTHS:
             with self.subTest(width=width):
                 _, evs = parse(text, width)
                 self.assertEqual(calls(evs), [])
-                self.assertEqual(joined(evs, "reasoning"), text[:text.index(THINK_END)])
+                self.assertEqual(joined(evs, "reasoning"), "a call starts with `<tool_call>` and a name\n")
+
+    def test_an_opener_split_across_tokens_is_not_thinking_text(self):
+        p, evs = parse("plan\n<tool_cl", 1)
+        self.assertEqual(joined(evs, "reasoning"), "plan\n<tool_cl")       # unfinished: the text it is
+        self.assertEqual(calls(evs), [])
+
+    def test_a_call_after_the_thinking_is_unchanged(self):
+        text = "plan\n</think>\n\n" + CALL
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                _, evs = parse(text, width)
+                self.assertEqual(joined(evs, "reasoning"), "plan\n")
+                self.assertEqual([c.name for c in calls(evs)], ["bash"])
+
+    def test_a_mid_line_mention_stays_thinking(self):
+        # the shape a run against a code-reading task produces: the thinking writes about the tag, mid-sentence
+        thought = ("the template reads a `<tool_call>` before its own `</think>`; a call in the middle of"
+                   " a sentence is the text it writes about")
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                _, evs = parse(thought + "\n</think>\n\nanswer", width)
+                self.assertEqual(calls(evs), [])
+                self.assertEqual(joined(evs, "reasoning"), thought + "\n")
                 self.assertEqual(joined(evs, "content"), "answer")
 
-    def test_a_mention_in_prose_stays_thinking(self):
-        # mid-line the opener is text; on its own line it is still text when no name follows it
-        text = ("I could write " + CALL_START + " mid-line, or on its own line\n" + CALL_START
-                + "\nwith no name behind it\n" + THINK_END + "\n\nanswer")
+    def test_a_line_start_mention_without_a_name_stays_thinking(self):
+        # a line of its own, but no `\n<function=` behind it: still what the thinking writes about
+        text = "plan\n<tool_call> is how the turn ends\n</think>\n\nanswer"
         for width in WIDTHS:
             with self.subTest(width=width):
                 _, evs = parse(text, width)
                 self.assertEqual(calls(evs), [])
-                self.assertEqual(joined(evs, "reasoning"), text[:text.index(THINK_END)])
+                self.assertEqual(joined(evs, "reasoning"), "plan\n<tool_call> is how the turn ends\n")
                 self.assertEqual(joined(evs, "content"), "answer")
 
-    def test_a_thinking_only_backtick_span_hides_no_real_call_after_it(self):
-        # the span closes on its own line: the call that follows it on a new line is real
-        text = ("note `quoted` text\n" + CALL + "\n" + THINK_END + "\n\nanswer")
+    def test_a_mention_then_the_real_call_at_a_line_start(self):
+        text = "I will use <tool_call> here\n" + CALL
         for width in WIDTHS:
             with self.subTest(width=width):
                 _, evs = parse(text, width)
                 self.assertEqual([c.name for c in calls(evs)], ["bash"])
-                self.assertEqual(joined(evs, "content"), "answer")
+                self.assertEqual(joined(evs, "reasoning"), "I will use <tool_call> here\n")
 
-    def test_a_malformed_call_inside_the_thinking_is_rethrown_as_thinking(self):
-        # the name never closes: the body ends at the first call close, the parse fails, and the raw tags come back
-        # as reasoning so the rest of the thinking and the answer still parse
-        raw = CALL_START + "\n" + FUNC_START + "bash\n" + CALL_END
-        text = "plan\n" + raw + "\nmore\n" + THINK_END + "\n\nanswer"
-        for width in WIDTHS:
-            with self.subTest(width=width):
-                _, evs = parse(text, width)
-                self.assertEqual(calls(evs), [])
-                # the newline after the rethrown tags is the lead strip after a call
-                self.assertEqual(joined(evs, "reasoning"), "plan\n" + raw + "more\n")
-                self.assertEqual(joined(evs, "content"), "answer")
 
-    def test_a_malformed_call_in_the_answer_is_rethrown_as_text(self):
-        raw = CALL_START + "\n" + FUNC_START + "bash\n" + CALL_END
-        p = OutputParser(thinking=False, tools=TOOLS, stream_tools=False)
-        evs = p.feed("answer " + raw + " tail") + p.finish()
+class ReplyThatEndsInItsCall(unittest.TestCase):
+    """The reply the log captured: thinking, its call, the turn's end. One pass, one call, no second generation."""
+
+    def run_reply(self, script):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, script, max_context=4096)
+        svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        svc.answer_room = 0                            # no thinking budget: its wrap is a pass of its own
+        evs = [x for kind, x in svc.run(tok.encode("hi"), True, TOOLS, 400, {}, threading.Event()) if kind == "event"]
+        return engine, evs
+
+    def test_the_call_does_not_come_back_as_a_second_call(self):
+        engine, evs = self.run_reply("let me look\n" + CALL)
+        self.assertEqual([c.name for c in calls(evs)], ["bash"])
+        self.assertEqual(joined(evs, "reasoning"), "let me look\n")
+        self.assertNotIn(CALL_START, joined(evs, "reasoning"))
+        self.assertEqual(len(engine.requests), 1)      # the turn ended in the call: no pass closed the thinking
+
+    def test_a_thinking_only_turn_is_still_closed_by_the_server(self):
+        engine, evs = self.run_reply("let me think about it\n")
+        self.assertEqual(len(engine.requests), 2)      # ended while thinking: the server closes it and goes on
         self.assertEqual(calls(evs), [])
-        self.assertEqual(joined(evs, "content"), "answer " + raw + " tail")
 
 
 if __name__ == "__main__":

@@ -37,7 +37,8 @@ Each model's page has the measured cost and speed: [Flash-Next](qwen38-flash-nex
 ## Greedy identity
 
 Pin the placement first, or experts moving between the CPU pool and the GPUs will round differently: `--adapt-swaps 0 --peer-adapt-swaps 0`,
-a fixed `--expert-cache N`, and a fixed peer tier.
+a fixed `--expert-cache N`, and a fixed peer tier. On Flash-Next the pinned setting also returns the prompt's expert-cache loan
+before the next decode window.
 
 Forced-window identity (the same window width must give the same rows):
 
@@ -56,6 +57,18 @@ bin/basalt --serve --model MODEL.basalt {--spec 0 | --spec 7} --expert-cache N -
 ```
 
 After `READY`, `GEN 256 temperature=0 ID,ID,...` on stdin returns `T ID` lines and ends with `DONE`; `QUIT` ends the session. `LH` hash lines on stderr. Compare per position, matching rows by position.
+
+Batch slots against solo requests, one build: each fixture prompt solo, alone in every slot, and all prompts together
+with the prompt-to-slot order rotated, token by token against the solo run (drafting off):
+
+```sh
+python3 tools/greedy_identity.py --slots bin/basalt --model PACK.basalt -- --expert-cache N --kv int8
+```
+
+A row's bits do not depend on its slot, its place in the window or the window's width, solo or batched. What can differ
+is the prompt read: a solo request reads a part of up to `--short-read` tokens through decode windows, a slot reads it
+batched, and the two are different computations ([prefill](qwen38-flash-next.md#prefill)). The check therefore runs
+with `--short-read 0`.
 
 ## Wikitext KLD
 
@@ -91,6 +104,7 @@ Every score is against the original model in BF16:
 | Qwen3.8-27B | unsloth's BF16 GGUF through `llama-perplexity` (llama.cpp 5676dfbe), wikitext-2, 100 chunks of 512, `-b 8192 -ub 8192` | 6.7437 (6.7411 on the scored rows) |
 | Hy4-flash | Tencent's BF16 checkpoint converted to a BF16 GGUF (llama.cpp 0a054d0b0), through `llama-perplexity` with the llama.cpp port's Engram gate norm epsilon set to FP32's and `add_bos_token=true`, wikitext-2, 100 chunks of 512; `hy4flash-bf16-base.kld` | 18.416 (over the 25,500 scored rows) |
 | Inkling 2 Mini | the official release with its experts dequantized to BF16 (no BF16 checkpoint exists; the release ships NVFP4 and MXFP8 experts): a BF16 GGUF from `convert_hf_to_gguf --outtype bf16` (llama.cpp 29b52d398), through `llama-perplexity`, wikitext-2, 100 chunks of 512, `-b 8192 -ub 8192`; `inkling2-bf16-base.kld`. Not comparable with the other models' true-BF16 bases | 7.0714 |
+| GLM-5.3-Flash | unsloth's BF16 GGUF (14 shards, 597.6 GiB) through `llama-perplexity`, wikitext-2, 100 chunks of 512, `-c 512 -b 2048 -ub 2048 -ngl 2 --n-cpu-moe 99`: the 597.6 GiB of weights fit neither the 16 GB card nor the 128 GB of host RAM, so they page from NVMe at 3.2 tok/s and the run takes 4 h 31 m; `glm5-bf16-base.kld` ([yomgui1/GLM-5.3-Flash-Basalt](https://huggingface.co/yomgui1/GLM-5.3-Flash-Basalt)), sha256 `374d93d6e2719f2de50cfb0076d2c040f9039f1ad6fb0e029cf8bc073f98de48` | 3.2276 (3.2260 on the scored rows) |
 | ERNIE-5.5-Flash | Baidu publishes an official BF16 checkpoint (`baidu/ERNIE-5.5-Flash-Preview-BF16`, ~560 GB); a wikitext-2 100-chunk BF16 KLD base needs a machine that fits the checkpoint | none |
 
 The official Flash-Next packs are scored against the Flash-Next base on their

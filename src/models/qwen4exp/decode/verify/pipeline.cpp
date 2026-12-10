@@ -105,7 +105,10 @@ bool Verifier::pl_qsa_copy(bool save, std::string& err) {
                 list.n = 0;
             }
         };
-        if (rows > 0) add(st.idx_pooled + (size_t) b0 * ID, mine, (int) (rows * ID));
+        if (rows > 0 && st.idx_pooled_stride == ID) add(st.idx_pooled + (size_t) b0 * ID, mine, (int) (rows * ID));
+        else   // a session's interleaved layers: a row at a time
+            for (int64_t r = 0; r < rows; ++r)
+                add(st.idx_pooled + (size_t) (b0 + r) * st.idx_pooled_stride, mine + r * ID, (int) ID);
         add(st.idx_block_pos, mine + kPairRows * ID, 1);
     }
     if (list.n > 0) word_copy_list(list, cs_);
@@ -119,13 +122,8 @@ bool Verifier::pl_qsa_copy(bool save, std::string& err) {
 bool Verifier::pl_commit_opt(int n_keep, std::string& err) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
-    h_commit_[0] = n_keep;
-    h_commit_[1] = n_keep - 1;
-    for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (++commit_epoch_ == 0) ++commit_epoch_;
-    h_commit_[2 + max_t_] = (int32_t) commit_epoch_;
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
+    stage_commit(n_keep);
+    const cudaError_t le = cudaGraphLaunch(commit_exec_[lazy_on() ? 1 : 0], cs_);
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
     if (ev_opt_ == nullptr && cudaEventCreateWithFlags(&ev_opt_, cudaEventDisableTiming) != cudaSuccess) {
         err = "verify: event create failed";
@@ -149,6 +147,12 @@ bool Verifier::run_pair(Verifier& b, int ta, const int32_t* toka, int64_t pa, co
     Verifier* const a1 = next_;
     Verifier* const b0 = &b;
     Verifier* const b1 = b.next_;
+    // Every exit of the pair stops the warm batches: a window's own exit stops its last one (serve_poll's end),
+    // but the r > 0 break, the error returns and the run_ends leave a batch live across the caller's work.
+    struct WarmStop {
+        Verifier* const vs[4];
+        ~WarmStop() { for (Verifier* v : vs) if (v != nullptr) v->stop_cpu_warm(); }
+    } warm_stop{{a0, a1, b0, b1}};
     tb = 0;
     if (a1 == nullptr || b1 == nullptr || a1->next_ != nullptr || b1->next_ != nullptr || pair_snap_ == nullptr ||
         b.pair_snap_ == nullptr) {
@@ -157,9 +161,17 @@ bool Verifier::run_pair(Verifier& b, int ta, const int32_t* toka, int64_t pa, co
     }
     for (Verifier* v : {a1, b1}) *(volatile uint32_t*) (v->h_flag_ + 12) = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    auto release_pair = [](Verifier* v0, Verifier* v1 = nullptr, Verifier* v2 = nullptr) {
+        for (Verifier* v : {v0, v1, v2})
+            if (v != nullptr) {
+                v->release_gpu_waits(5000);
+                (void) v->peer_released();
+            }
+    };
     progress_at("pipelined windows: launching the window", ta);
-    if (!a0->run_begin(ta, toka, pa, err) || !a1->run_begin(ta, toka, pa, err)) return false;
-    if (!a0->run_serve(pool, usera, err)) return false;
+    if (!a0->run_begin(ta, toka, pa, err)) return false;
+    if (!a1->run_begin(ta, toka, pa, err)) { release_pair(a0); return false; }
+    if (!a0->run_serve(pool, usera, err)) { release_pair(a0, a1); return false; }
     // stage 0's last ring is served; the guess comes from drafts the drafter makes beside the window
     progress_at("pipelined windows: waiting for the drafts of the next window", ta);
     tb = guess(tokb);
@@ -167,25 +179,27 @@ bool Verifier::run_pair(Verifier& b, int ta, const int32_t* toka, int64_t pa, co
         // what the window changes in stage 0's state is saved, A is committed as if every row is kept, and B follows on
         // the same card
         progress_at("pipelined windows: launching the next window", tb);
-        if (!a0->pl_save(err) || !a0->pl_commit_opt(ta, err)) return false;
-        if (!b0->run_begin(tb, tokb, pa + ta, err, a0->ev_opt_)) return false;
+        if (!a0->pl_save(err) || !a0->pl_commit_opt(ta, err)) { release_pair(a0, a1); return false; }
+        if (!b0->run_begin(tb, tokb, pa + ta, err, a0->ev_opt_)) { release_pair(a0, a1); return false; }
     }
     progress_at("pipelined windows: serving the window and the next one", ta);
     void* const user1 = a0->next_user_;
     bool b_done = tb == 0;
     for (;;) {
         const int r = a1->serve_poll(pool, user1, err);
-        if (r < 0) return false;
+        if (r < 0) { release_pair(a1, a0, tb > 0 ? b0 : nullptr); return false; }
         if (r > 0) break;
         if (!b_done) {
             const int rb = b0->serve_poll(pool, userb, err);
-            if (rb < 0) return false;
+            if (rb < 0) { release_pair(b0, a1, a0); return false; }
             b_done = rb > 0;
         }
         basalt::platform::cpu_relax();
     }
     progress_at("pipelined windows: finishing the window", ta);
-    return a1->run_end(outa, err) && a0->run_end(nullptr, err);
+    if (!a1->run_end(outa, err)) { release_pair(a0, tb > 0 ? b0 : nullptr); return false; }
+    if (!a0->run_end(nullptr, err)) { if (tb > 0) release_pair(b0); return false; }
+    return true;
 }
 
 // Stage 1 keeps A whole.

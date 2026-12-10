@@ -1079,15 +1079,10 @@ void test_experts_fp4() {
     };
     run(R, dids, dx, dw, y, true);
     const std::vector<float> got = host(y, (size_t) R * E);
-    // the CPU reference on the first 8 rows: exact weights, x and H rounded to two FP4 terms on sm_100+ or FP16 on Ada sm_89
+    // the CPU reference on the first 8 rows: exact weights, x and H rounded to two FP4 terms
     std::vector<double> ref((size_t) 8 * E, 0.0);
     for (int r = 0; r < 8; ++r) {
-#if BASALT_CUDA_CC >= 100
         const std::vector<float> xq = fp4_two_round(&x[(size_t) r * E], E);
-#else
-        std::vector<float> xq((size_t) E);
-        for (int c = 0; c < E; ++c) xq[(size_t) c] = __half2float(__float2half_rn(x[(size_t) r * E + c]));
-#endif
         for (int s = 0; s < K; ++s) {
             const int e = ids[(size_t) r * K + s];
             const float* t = &ex.tail[(size_t) e * 4];
@@ -1102,12 +1097,7 @@ void test_experts_fp4() {
                 u *= t[1];
                 hh[f] = (float) (4.0 * std::tanh(g / 4.0) * sig(g) * 25.0 * std::tanh(u / 25.0) * t[2]);
             }
-#if BASALT_CUDA_CC >= 100
             const std::vector<float> hq = fp4_two_round(hh.data(), F);
-#else
-            std::vector<float> hq((size_t) F);
-            for (int f = 0; f < F; ++f) hq[(size_t) f] = __half2float(__float2half_rn(hh[(size_t) f]));
-#endif
             for (int c = 0; c < E; ++c) {
                 double ov = 0;
                 for (int f = 0; f < F; ++f) ov += (double) ex.wd[e][(size_t) c * F + f] * hq[(size_t) f];

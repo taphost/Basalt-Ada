@@ -23,18 +23,44 @@
 
 namespace basalt::kernels {
 
-/// scores [nq, max_blocks]; q_idx [nq, idx_n_head, idx_dim] (normed and rotated); steps [nq, kStepCount].
-void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+/// scores [nq, max_blocks]; q_idx [nq, idx_n_head, idx_dim] (normed and rotated); steps [nq, kStepCount]. Every entry
+/// below reads pooled row b at pooled + b * pooled_stride (idx_dim: contiguous; a session's interleaved layers: wider).
+void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
                       int64_t active_blocks = -1,    ///< > 0 launches only this many blocks (the
                                                      ///< batch's largest n_bid + 1; not for a captured graph)
                       bool skip_identity = false);   ///< nothing written when every query's selection is the identity
                                                      ///< (n_kv <= width: the top-k reads no score)
 
+/// qsa_block_scores for a 256-wide indexer head (Qwen4-MoE): the same scores, a lane holding eight dimensions; qsa_block_scores
+/// and qsa_block_scores_seg call it for that geometry.
+void qsa_block_scores_wide(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+
 /// The same scores on tensor cores (3xTF32, FP32-level accuracy but another summation order: not bitwise; the tail
 /// block n_bid is the warp kernel's arithmetic). For the prompt path; false (nothing launched) on another geometry.
-bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+
+/// The same scores in BF16 MMA (adapted from NInfer's indexer scorer; the prompt path's): BF16 operands, FP32
+/// accumulation, so a near-tie can select differently from the FP32 scorers; the tail block n_bid is the warp kernel's
+/// arithmetic. False (nothing launched) on another geometry or a card without tensor cores.
+/// Whether qsa_block_scores_bf16 runs on the current device for these shapes (it opts in its shared memory once per device).
+bool qsa_block_scores_bf16_ready(const QsaShapes& s);
+bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+
+/// The prompt path's top-k as a partitioned radix select (adapted from NInfer's indexer select; qsa_topk_part.cu):
+/// the same ids as qsa_block_topk (block keys are unique: score order over the block index). Each 4096-block partition
+/// keeps its best blocks, a query of several partitions then selects among them, 16 lists of candidates a CTA and as
+/// many levels of that as the context needs: one path at every depth. `scratch` holds the candidates
+/// (qsa_block_topk_part_scratch_bytes for the whole call; a smaller scratch runs the call a slice of queries at a time,
+/// none is needed within one partition). False (nothing launched) for another geometry or a scratch too small for one
+/// query.
+uint64_t qsa_block_topk_part_scratch_bytes(int64_t nq, int64_t max_blocks);
+bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                         const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes, void* stream,
+                         int64_t active_blocks);
 
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -46,21 +72,13 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
                                                                                                       ///< Omit it for captured graphs whose context can grow after capture.
 /// The same ids on a thread-block cluster of 8 CTAs per query (needs thread-block clusters). qsa_block_topk takes it for calls
 /// of up to 16 queries. False (nothing launched) where it cannot run: a device without
-/// thread-block clusters, or a capacity whose keys do not fit one cluster's shared memory. Capturable.
+/// thread-block clusters, or a capacity of more than 65,535 blocks a CTA (16-bit counts between the CTAs). Capturable.
 bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                             const QsaShapes& s, int32_t* ids, void* stream);
 /// The original kernel (256 threads, one shared histogram, keys read from memory on every radix pass), for tests and
 /// The same ids.
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);
-/// Scratch bytes needed by qsa_block_topk_part for `nq` queries up to `max_blocks` blocks (0 within one 4096-block partition).
-uint64_t qsa_block_topk_part_scratch_bytes(int64_t nq, int64_t max_blocks);
-/// Partitioned multi-CTA radix top-k select (adapted from NInfer; qsa_topk_part.cu): identical ids to qsa_block_topk
-/// at every depth. Each 4096-block partition keeps its K best, then merges 16 lists per CTA across as many levels as
-/// needed. A smaller scratch runs slices of queries at a time; returns false if unsupported or scratch cannot hold 1 query.
-bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                         const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes, void* stream,
-                         int64_t active_blocks = -1);
 
 /// Two-pass scores for the prompt path (the bound and the rule: qsa_two_pass.hpp): a scores row that qsa_block_topk
 /// turns into the ids of qsa_block_scores_tc's row.  Every block is scored once in single-pass TF32, the blocks whose
@@ -71,9 +89,9 @@ bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, 
 /// launched): a card where qsa_block_scores_tc does not run, another geometry, nq > nq_cap, too little scratch.
 uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks);
 /// Once per layer and chunk, after the indexer appends and before the calls: the norms of the pooled keys [0, n_blocks).
-bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
+bool qsa_two_pass_keys(const float* pooled, int64_t pooled_stride, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
                        uint64_t scratch_bytes, void* stream);
-bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+bool qsa_block_scores_two_pass(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps,
                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
                                void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks);
 /// A check right after a two-pass call and its qsa_block_topk, against the 3xTF32 row and ids of the same queries

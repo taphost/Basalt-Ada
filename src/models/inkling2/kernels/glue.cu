@@ -28,9 +28,6 @@ namespace {
 
 namespace bk = basalt::kernels;
 
-__device__ __forceinline__ int64_t i64_min(int64_t a, int64_t b) { return a < b ? a : b; }
-__device__ __forceinline__ uint64_t u64_min(uint64_t a, uint64_t b) { return a < b ? a : b; }
-
 static_assert(kDecodeRows + kConv - 1 <= kConvRing, "a window's rows and the positions they read fit the ring");
 
 constexpr int kThreads = 768;
@@ -214,7 +211,7 @@ __device__ __forceinline__ void norm_out(const float (&x)[kPer], const float (&w
         }
         return;
     }
-    if (q8) q8_store3(y, reinterpret_cast<Q81*>(q8) + (size_t) r * (kWidth / 32), wp, lane);
+    q8_store3(y, reinterpret_cast<Q81*>(q8) + (size_t) r * (kWidth / 32), wp, lane);
 }
 
 using prep::conv_in;
@@ -238,13 +235,15 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(ring + (size_t) (pj % kConvRing) * w), "r"((unsigned) (w * 4))
                          : "memory");
+#else
+            (void) ring;
 #endif
         }
     }
     const int lo = a.kv_window > 0 ? max(0, p0 - a.kv_window + 1) : 0;
     const int n = p0 - lo;
     if (n <= 0 || n > kKvAheadCells) return;
-    const int64_t c0 = lo % a.kv_cap, run1 = i64_min((int64_t) n, a.kv_cap - c0), run2 = n - run1;
+    const int64_t c0 = lo % a.kv_cap, run1 = min((int64_t) n, a.kv_cap - c0), run2 = n - run1;
     const uint64_t b1 = (uint64_t) run1 * a.kv_cell, b2 = (uint64_t) run2 * a.kv_cell;
     constexpr uint64_t kPiece = 32768;
     const uint64_t n1 = (b1 + kPiece - 1) / kPiece, n2 = (b2 + kPiece - 1) / kPiece;
@@ -253,9 +252,11 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
         const uint64_t i = j % (n1 + n2);
         const uint64_t start = i < n1 ? (uint64_t) c0 * a.kv_cell + i * kPiece : (i - n1) * kPiece;
         const uint64_t end = i < n1 ? (uint64_t) c0 * a.kv_cell + b1 : b2;
-        const uint64_t take = u64_min(kPiece, end - start);
+        const uint64_t take = min(kPiece, end - start);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(base + start), "r"((unsigned) take) : "memory");
+#else
+        (void) base; (void) start; (void) take;
 #endif
     }
 }
@@ -833,7 +834,7 @@ __global__ void __launch_bounds__(kThreads) post_attn_kernel(PostAttn a) {
         for (int j = 0; j < kPer; ++j) a.mix_out[(size_t) r * kWidth + threadIdx.x + j * kThreads] = mixed[j];
         return;
     }
-    norm_out(mixed, nw, a.eps, a.q8, a.xh, a.xh_bf16, a.norm_out, r, red);
+    norm_out(mixed, nw, a.eps, nullptr, a.xh, a.xh_bf16, a.norm_out, r, red);
 }
 
 void check_rows(int rows, const char* what) {

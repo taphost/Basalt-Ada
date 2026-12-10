@@ -7,8 +7,8 @@ namespace basalt::spec {
 namespace {
 
 // The shape of a round's cost by window size, relative to one token, used only below the smallest measured size or
-// while a single size is measured (two measured sizes give the cost of a row; measured round times replace both). It
-// sits between the measured curves: steeper with every missed expert on the CPU, flatter with the default CPU/DMA split.
+// while a single size is measured (two measured sizes give the cost of a row; measured round times replace both).
+// `kShape` sits on the CPU-spilled MoE curve; `kResidentRow` is the flatter Tensor Core slope when all weights stay on card.
 constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
                                                     3.95, 4.3, 4.65, 5.0, 5.35, 5.7, 6.05, 6.4};
 constexpr double kResidentRow = 0.14;

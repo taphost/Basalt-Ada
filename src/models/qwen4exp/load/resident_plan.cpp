@@ -26,6 +26,35 @@ int resident_plan(Context& context) {
     auto& drive = *context.drive;
     auto& d_res = *context.d_res;
 
+    if (g.dense()) {
+        // No experts: no RAM copy, pool of expert workers, loans or peers.  What the later stages read is set to its empty value.
+        auto no_share = []() {};
+        int64_t no_pct = 90;
+        int64_t max_chunk = 16384;
+        int64_t ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
+        bool no_adapt = false;
+        basalt::core::FileCache no_file_cache;
+        int64_t no_lend = -1;
+        std::vector<std::pair<int32_t, int32_t>> no_held, no_only;
+        uint64_t no_only_bytes = 0;
+        auto no_peer = []() -> int { return 0; };
+        auto& pool = pool_store.emplace(1, basalt::kernels::cpu::PoolAffinity::All);
+        drive.d.pool = &pool;
+        context.measure_pinned_share = no_share;
+        context.lend_pct_for_share = []() -> int64_t { return kMaxLendPct; };
+        context.auto_lend_pct = &no_pct;
+        context.kMaxAutoChunk = &max_chunk;
+        context.auto_ceiling = &ceiling;
+        context.open_peer = no_peer;
+        context.adapt_fast_on = &no_adapt;
+        context.file_cache = &no_file_cache;
+        context.lend_from = &no_lend;
+        context.stage_held = &no_held;
+        context.pool = &pool;
+        context.peer_only = &no_only;
+        context.peer_only_bytes = &no_only_bytes;
+        return split_plan(context);
+    }
     // ================================ THE PERSISTENT ENGINE (--serve) ================================
     //
     // The weights, the expert arena and the VRAM tier load once; then requests arrive on stdin, one per line,
@@ -70,10 +99,11 @@ int resident_plan(Context& context) {
     // complement to size it from, so it stays at 8192.
     // On one card that holds every expert in VRAM a chunk past 16384 tokens costs more than it saves: the loan it needs
     // refills after the prompt, and the refill is the PCIe link's.  When experts stream from RAM, every chunk streams
-    // them again, so fewer, longer chunks read faster and that card keeps this tree's larger cap.
+    // them again, so fewer, longer chunks read faster and that card keeps the larger cap; so do cards in a mode of their
+    // own (gpu-mode peer, layer split).
     const bool experts_in_vram = cache_fill_bytes >= expert_total_bytes;
     const int64_t kMaxAutoChunk = o.gpus.cards.size() <= 1 && experts_in_vram ? 16384
-                                  : basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 32768 : 16384;
+                                  : basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 65536 : 16384;
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
     if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
@@ -119,7 +149,8 @@ int resident_plan(Context& context) {
     const bool adapt_fast_on = o.serve && o.adapt_every > 0 && o.adapt_swaps > 0;
     // ---- the host buffers serving takes at its peak, before the RAM copy reads the free memory: RAM held for the prompt
     // path's two PLE row buffers and a layer split's hand-off buffers at the largest chunk a prompt may be read in, and
-    // the checkpoint pool every chain shares (--checkpoint-pool-mib)
+    // the solo chain's checkpoints (--prompt-cache, within --checkpoint-pool-mib); the serve start adds the slots'
+    // checkpoints to that pool from the RAM the copy leaves
     {
         const int64_t chunk_max = o.prefill_auto ? auto_ceiling : o.prefill_chunk;
         bool ok = true;
@@ -134,7 +165,7 @@ int resident_plan(Context& context) {
             std::vector<uint64_t> parts;
             checkpoint_parts(g, ss, stages, bytes, parts);
             const CheckpointBlocks cb = checkpoint_blocks(bytes, parts, (uint64_t) o.checkpoint_pool_mib << 20,
-                                                          o.prompt_cache, o.batch);
+                                                          o.prompt_cache, 0);
             if (cb.pool == 0)
                 return fatal_start_error("--checkpoint-pool-mib " + std::to_string(o.checkpoint_pool_mib) +
                                          " fits fewer than two checkpoints of this model (" +
@@ -183,10 +214,13 @@ int resident_plan(Context& context) {
         const auto topo = basalt::platform::detect_cpu_topology(true, basalt::platform::CpuAffinity::All);
         bp::AutoInputs in;
         in.ram_total = basalt::platform::total_physical_memory();
-        // the container-aware reading (a memory cap below the machine's RAM), the one the RAM copy is checked against
-        in.ram_available = basalt::platform::available_memory();
-        if (basalt::platform::HostMemory hm; basalt::platform::host_available_memory(hm) && hm.available > 0)
-            in.ram_available = in.ram_available > 0 ? std::min(in.ram_available, hm.available) : hm.available;
+        // the RAM copy is sized from the total RAM (a container's cap lowers it), not the free reading: the page
+        // cache the load drops is not free RAM.  A pinned copy is sized from what may be pinned instead.
+        uint64_t base_ram = o.resident_pin ? basalt::platform::pinnable_memory() : in.ram_total;
+        if (base_ram == 0) base_ram = basalt::platform::available_memory();
+        if (basalt::platform::HostMemory hm; basalt::platform::host_available_memory(hm))
+            if (hm.cgroup_limit < base_ram) base_ram = hm.cgroup_limit;
+        in.ram_available = base_ram > 0 ? base_ram : basalt::platform::available_memory();
         in.peer = o.peer_devices.size() == 1 && o.resident_cpu_experts;   // peer-exclusive: one tier card
         in.serve = o.serve;
         in.worker_cores = (int) topo.worker_cores.size();

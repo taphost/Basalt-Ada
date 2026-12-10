@@ -96,7 +96,9 @@ NvmlCards read_nvml() {
                 char u[96] = {0};
                 if (uuid && uuid(h, u, sizeof u) == 0) id = u;
                 int ma = 0, mi = 0;
-                if (cc && cc(h, &ma, &mi) == 0) { c.cc_major = ma; c.cc_minor = mi; }
+                const int got = cc ? cc(h, &ma, &mi) : -1;
+                if (got == 3) continue;   // NVML_ERROR_NOT_SUPPORTED: no compute capability, not a CUDA card (an NPU)
+                if (got == 0) { c.cc_major = ma; c.cc_minor = mi; }
                 MemInfo m{};
                 if (mem && mem(h, &m) == 0) c.vram = m.total;
                 unsigned width = 0, mhz = 0;
@@ -292,10 +294,13 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
         return head + " takes at most " + std::to_string(most) + " cards" +
                (c.mode == GpuMode::Peer ? " (the main card and " + std::to_string(most - 1) + (most == 2 ? " peer)" : " peers)") : std::string()) +
                "; gpu names " + std::to_string(c.cards.size());
-    // an sm_89 peer (a -DPEER_ADA=ON build) runs only the peer kernels that build compiles for it
+    // an sm_89 peer in a non-sm_89 build (-DPEER_ADA=ON) runs only the peer kernels that build compiles for it;
+    // when sm_89 IS this build's own capability, every model's peer kernels are already compiled for sm_89
     for (size_t i = 1; c.mode == GpuMode::Peer && !m.peer_ada && i < c.cards.size(); ++i) {
         const int k = c.cards[i];
-        if (k >= 0 && (size_t) k < visible.size() && visible[(size_t) k].cc_major == 8 && visible[(size_t) k].cc_minor == 9)
+        if (k >= 0 && (size_t) k < visible.size() &&
+            !core::cuda_cc_is_ours(visible[(size_t) k].cc_major, visible[(size_t) k].cc_minor) &&
+            visible[(size_t) k].cc_major == 8 && visible[(size_t) k].cc_minor == 9)
             return "gpu-mode peer: " + gpu_label(visible, k) + " is " + arch_name(visible[(size_t) k]) + "; " + model + " runs peer on " + core::cuda_cc_name() + " cards";
     }
     return {};
@@ -377,7 +382,8 @@ std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& 
     return "{" + (arch.empty() ? std::string() : "\"arch\":" + json_str(arch) + ",\"model\":" + json_str(model_name) + ",\"community_kv\":" + json_str(community_kv) + ",\"quality_flags\":" + json_str(quality_flags) +
                                      ",\"quality_window\":\"" + std::to_string(quality_window) + "\",\"lossy\":" + json_str(lossy) + ",\"spec\":" +
                                      std::to_string(spec) + ",\"max_context\":" + std::to_string(max_context) + ",") + "\"devices\":" + json_str(devices) + ",\"cards\":[" + cards + "],\"mode\":" + json_str(gpu_mode_name(c.mode)) + ",\"shares\":[" + shares + "],\"notes\":[" + notes +
-           "],\"warning\":" + json_str(c.warning) + ",\"error\":" + json_str(c.error) + "}";
+           "],\"warning\":" + json_str(c.warning) + ",\"error\":" + json_str(c.error) +
+           ",\"visible_count\":" + std::to_string(visible.size()) + "}";
 }
 
 bool select_gpus(const std::string& text, const std::string& mode_text, const std::string& share_text, const char* label,

@@ -1,3 +1,4 @@
+#include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
@@ -28,8 +29,21 @@
 #include <vector>
 
 namespace basalt::core {
+
+int Verifier::tile_type(int64_t l) const {
+    if (g_ == nullptr || g_->dense() || l < 0) return 0;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    if (!lay.native || (size_t) l >= lay.fmt.size() || lay.has_per_expert(l)) return 0;
+    const auto& f = lay.fmt[(size_t) l];
+    if (f.n_embd != 2048 || f.n_ff != 512 || f.up_type != f.gu_type || f.d_type != f.gu_type) return 0;
+    const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
+    if (f.gu_type == 40 && L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16) return ar_on() ? 40 : 0;
+    if (f.gu_type == 46 && L.bytes == lay.blob_bytes(l)) return 46;
+    return 0;
+}
 using namespace verify_detail;
 
+// The staged copies of the last batch window, in ns: [layer * 2] the copy's start and [layer * 2 + 1] its end (0: none this window)
 bool Verifier::link_stamps(std::vector<unsigned long long>& out) {
     if (link_st_ == nullptr) return false;
     out.assign((size_t) (le_ - lb_) * 2, 0);
@@ -37,28 +51,39 @@ bool Verifier::link_stamps(std::vector<unsigned long long>& out) {
     return cudaMemcpy(out.data(), link_st_, out.size() * 8, cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
-int Verifier::dm_rows() const {
-    const int k = ss_ != nullptr ? std::max(1, (int) ss_->k) : 10;
-    return peer_ != nullptr ? basalt::kernels::kVerifyDmMaxT
-                            : std::min(basalt::kernels::kVerifyDmMaxRows, basalt::kernels::kDmCap / k);
-}
-
 bool Verifier::dm_init(std::string& err) {
     using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    const int dm_t = std::min(max_t_, dm_rows());
     const char* why = nullptr;
+    bool fine = false;   // the planner is off because nothing needs it
+    // the peer card's kernel holds kVerifyDmMaxT rows; CUDA0's own planners kDmCap entries
+    const bool peers = peer_ != nullptr || !xpeers_.empty();
+    const int64_t layer_end = le_ < 0 ? g.n_layers : le_;
+    // a split stage's slot table covers its own cache, and the upload reads every layer's slot ids, so a width the
+    // grouped kernels take on one card stays off here. 640-wide layers still join, as they do on a peer.
+    const bool split = lb_ != 0 || layer_end != g.n_layers;
+    const int rows = peers ? (int) kVerifyDmMaxT : std::min((int) kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, ss_->k)));
+    // One card's whole model that starts with every expert in VRAM runs the zero-doorbell graph and takes the tail once
+    // some leave (refresh_ar), so its tail is built here all the same.  A stage of a layer split or beside a peer card
+    // keeps the host-planned doorbell graph for those windows (beside a peer the tail brings the head and mixer splits
+    // with it), and a forced zero-doorbell graph never leaves.
+    const bool leaves = !peers && !split && !ar_forced_;
     if (!lay.native) why = "the experts are not a native pack";
-    else if (all_resident_) why = "every expert is resident";
+    else if (all_resident_ && !leaves) { why = "every expert is resident"; fine = true; }
     else if (hits_.h_res == nullptr) why = "no host residency table";
-    else if (dm_t < 1 || (int64_t) solo_max_t() * ss_->k > kDmCap) why = "the window is too large";
+    else if ((int64_t) std::min(max_t_, rows) * ss_->k > kDmCap) why = "the window is too large";   // (a batch window of more rows than a segment runs the host-planned tail)
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
         const auto& f = lay.fmt[(size_t) l];
-        if (!dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) why = "an expert format the kernels do not cover";
+        if (!dec_moe_layer_ok(f, peers || split)) why = "an expert format the kernels do not cover";
+        // a split stage with no peer keeps the 640-wide tail: its slot table covers its own cache. NVFP4 2048 x 512
+        // joins when a peer card is present.
+        else if (split && !peers && f.n_ff != 640) why = "an expert format the kernels do not cover";
     }
     if (why != nullptr) {
-        basalt::log::warn("basalt verify", "the device-planned MoE tail is off: %s", why);
+        if (fine) basalt::log::info("basalt verify", "the device-planned MoE tail is not needed: %s", why);
+        else if (all_resident_ && lay.native) basalt::log::info("basalt verify", "the device-planned MoE tail is off: %s (every expert is resident)", why);
+        else basalt::log::warn("basalt verify", "the device-planned MoE tail is off: %s", why);
         if (route_tail_skip_ > 0) basalt::log::info("basalt verify", "route-tail-skip is off: it needs the device-planned MoE tail");
         if (route_prior_ > 0.0f) basalt::log::info("basalt verify", "route-prior is off: it needs the device-planned MoE tail");
         route_tail_skip_ = 0;
@@ -67,7 +92,8 @@ bool Verifier::dm_init(std::string& err) {
     }
     DecMoe* d = new DecMoe;
     dm_ = d;
-    const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_t, K = ss_->k;
+    dm_rows_ = std::min(max_t_, rows);
+    const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_rows_, K = ss_->k;
     d->rings = (int) (basalt::kernels::loop_adapter().loaded() ? n_steps_ : (le_ - lb_));
     d->x_stride = (size_t) (T * N);
     d->xq_stride = (size_t) (T * (N / 32) * 36);
@@ -118,7 +144,11 @@ bool Verifier::dm_init(std::string& err) {
         d->pin = nullptr;
     }
     // the warm-ups' predictors, quantized once: every layer's router in int8 for the peer's, in 4-bit for the CPU pool's
-    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16;
+    // the CPU warm-up is for layers with q8 activation rows
+    const bool float_rows = std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const basalt::kernels::cpu::NativeFmt& f) {
+        return f.gu_act == basalt::kernels::cpu::kNativeActF32;
+    });
+    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 && !float_rows;
     std::vector<int8_t> rq_h;
     std::vector<float> rs_h;
     std::vector<uint8_t> rq4_h;
@@ -210,7 +240,7 @@ bool Verifier::dm_init(std::string& err) {
             w->layer_bytes[(size_t) l] = lay.fmt[(size_t) l].bytes;
             w->layer_down_off[(size_t) l] = lay.fmt[(size_t) l].down_off;
         }
-        w->logits.assign((size_t) dm_t * g.n_expert, 0.0f);
+        w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
         d->warm = w;
     }
     std::string served;
@@ -219,7 +249,8 @@ bool Verifier::dm_init(std::string& err) {
         for (const DecMoe::XPeer& x : d->xp) served += ", then " + std::to_string(x.pblocks) + " on CUDA" + std::to_string(x.dev);
         served += ")";
     }
-    basalt::log::info("basalt verify", "the MoE tail planned on the device%s", served.c_str());
+    basalt::log::info("basalt verify", "the MoE tail planned on the device%s%s", served.c_str(),
+                 all_resident_ ? ", for the windows with experts out of VRAM" : "");
     if (d->warm != nullptr)
         basalt::log::info("basalt verify", "the CPU pool warms its likeliest next-layer expert between doorbells");
     return true;

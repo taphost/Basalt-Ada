@@ -3,9 +3,7 @@
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
-#include "basalt/vision/encoder_cpu.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
-#include "basalt/vision/mmproj.hpp"
 #include "basalt/vision/encoder_region.hpp"
 #include "models/inkling2/vision.hpp"
 
@@ -28,10 +26,9 @@ public:
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
     /// Stages the projector, makes the stream and product handle, and encodes one picture of the largest size in a temporary
-    /// region (the product library loads its kernels on first use): call before the caches are sized. When `on_cpu` is true,
-    /// validates the projector header lazily and keeps 0 MiB retained until an image request runs `CpuEncoder`.
-    bool stage(const core::FileRange& section, int n_embd, std::string& err, bool on_cpu = false);
-    bool staged() const { return enc_ != nullptr || cpu_mode_; }
+    /// region (the product library loads its kernels on first use): call before the caches are sized.
+    bool stage(const core::FileRange& section, int n_embd, std::string& err);
+    bool staged() const { return enc_ != nullptr; }
     /// The model's lender, set once after `stage` (the warm-up's region takes free memory, before the caches are sized).
     void set_lender(vision::RegionLender lender) { region_.set_lender(std::move(lender)); }
     size_t weights_bytes() const;
@@ -43,19 +40,13 @@ public:
     bool encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid,
                 std::string& err);
     /// The region goes back to the driver and its room to the lender.
-    void release();
+    void release() { region_.release(); }
 
 private:
     bool run(const vision::Image& src, const std::vector<uint8_t>& alpha, const ImagePlan& plan, std::vector<float>& rows,
              std::string& err);
 
     std::unique_ptr<vision::CudaEncoder> enc_;
-    std::unique_ptr<vision::Mmproj> mp_;
-    std::unique_ptr<vision::CpuEncoder> cpu_enc_;
-    core::FileRange cpu_section_;
-    bool cpu_mode_ = false;
-    int cpu_n_embd_ = 0;
-    size_t cpu_bytes_ = 0;
     vision::EncoderRegion region_;   ///< after enc_: dropped before it
 };
 

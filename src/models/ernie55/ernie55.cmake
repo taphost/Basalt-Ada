@@ -6,7 +6,6 @@ add_library(ernie55_kernels STATIC
     src/models/ernie55/kernels/hca.cu
     src/models/ernie55/kernels/mla_dsa.cu
     src/models/ernie55/kernels/dspark.cu
-    src/models/ernie55/kernels/moe_dec.cu
     src/models/ernie55/kernels/q8x.cu
 )
 target_include_directories(ernie55_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -18,7 +17,6 @@ add_library(model_ernie55 STATIC
     src/models/ernie55/dspark.cpp
     src/models/ernie55/model.cpp
     src/models/ernie55/session.cpp
-    src/models/ernie55/decode_moe.cpp
     src/models/ernie55/tokenizer/pretok_ernie55.cpp
 )
 target_include_directories(model_ernie55
@@ -61,11 +59,19 @@ if(BUILD_TESTING)
     target_link_libraries(ernie55_pack_test PRIVATE model_file platform)
     basalt_cpu_test(NAME ernie55_pack_test COMMAND ernie55_pack_test)
 
+    add_executable(ernie55_context_policy_test
+        src/models/ernie55/context_policy_test.cpp
+    )
+    target_include_directories(ernie55_context_policy_test
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    basalt_cpu_test(NAME ernie55_context_policy_test COMMAND ernie55_context_policy_test)
+
     add_executable(ernie55_kernels_parity
         src/models/ernie55/kernels/kernels_parity.cpp
     )
     target_include_directories(ernie55_kernels_parity PRIVATE ${_gpu_include_directories})
-    target_link_libraries(ernie55_kernels_parity PRIVATE ernie55_kernels kernels ${_gpu_runtime_target})
+    target_link_libraries(ernie55_kernels_parity PRIVATE ernie55_kernels kernels CUDA::cublas ${_gpu_runtime_target})
     basalt_gpu_test(NAME ernie55_kernels_parity COMMAND ernie55_kernels_parity)
 
     add_executable(ernie55_dspark_parity

@@ -14,7 +14,7 @@ import config_v1_to_v2 as migrate  # noqa: E402
 from serve.config import ENTRY_OPTIONS, MODEL_OPTIONS, build_parser, load_config_file  # noqa: E402
 
 OLD = {"server": {"model": "m.basalt", "alias": "Name", "gpu": "auto", "vision": "dynamic", "host": "0.0.0.0", "port": 8080,
-                  "parallel": 4, "slot-full-context": True, "idle-sleep": 300},
+                  "slot-full-context": True, "idle-sleep": 300},
        "engine": {"max-context": 262144, "kv": "int8", "vram-reserve-mib": 500, "pool-workers": 8,
                   "conversation-cache-disk-mib": 32768}}
 
@@ -30,7 +30,7 @@ class Migration(unittest.TestCase):
         self.assertEqual(migrate.migrated(OLD), {
             "version": 2,
             "engine": {"conversation-cache-disk-mib": 32768, "idle-sleep": 300, "pool-workers": 8, "vram-reserve-mib": 500},
-            "models": [{"alias": "Name", "gpu": "auto", "kv": "int8", "max-context": 262144, "model": "m.basalt", "parallel": 4,
+            "models": [{"alias": "Name", "gpu": "auto", "kv": "int8", "max-context": 262144, "model": "m.basalt",
                         "slot-full-context": True, "vision": "dynamic"}],
             "server": {"host": "0.0.0.0", "port": 8080}})
 
@@ -95,6 +95,16 @@ class Migration(unittest.TestCase):
     def test_entry_keys_cover_all_serve_model_options(self):
         missing = (ENTRY_OPTIONS | MODEL_OPTIONS) - migrate.MODEL_OPTIONS
         self.assertEqual(missing, set())
+
+    def test_migrates_media_cache_as_a_model_option(self):
+        for enabled in (False, True):
+            for section in ("server", "engine"):
+                old = {"server": {"model": "m.basalt"}, "engine": {}}
+                old[section]["media-cache"] = enabled
+                new = migrate.migrated(old)
+                self.assertEqual(new["models"][0]["media-cache"], enabled)
+                self.assertNotIn("media-cache", new.get("server", {}))
+                self.assertNotIn("media-cache", new.get("engine", {}))
 
     def test_migrates_gpu_reasoning_and_video_keys(self):
         old = {

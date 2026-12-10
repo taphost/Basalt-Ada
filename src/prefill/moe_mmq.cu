@@ -102,8 +102,13 @@ __global__ void swiglu_kernel(const float* __restrict__ gu, float* __restrict__ 
     const float* row = gu + r * 2 * n_ff;
     float g = interleaved ? row[2 * k] : row[k], u = interleaved ? row[2 * k + 1] : row[n_ff + k];
     if (tail == nullptr) {
-        if constexpr (CAP) h[i] = __fmul_rn(__fmul_rn(cg * tanhf(g / cg), 1.0f / (1.0f + expf(-g))), cu * tanhf(u / cu));
-        else h[i] = g / (1.0f + __expf(-g)) * u;
+        if constexpr (CAP) {
+            const float gc = cg > 0.0f ? cg * tanhf(g / cg) : g;
+            const float uc = cu > 0.0f ? cu * tanhf(u / cu) : u;
+            h[i] = __fmul_rn(__fmul_rn(gc, 1.0f / (1.0f + expf(-g))), uc);
+        } else {
+            h[i] = g / (1.0f + __expf(-g)) * u;
+        }
         return;
     }
     // the row's expert: given, or the last q with bounds[q] <= r
@@ -114,8 +119,13 @@ __global__ void swiglu_kernel(const float* __restrict__ gu, float* __restrict__ 
     const float4 s = *(const float4*) ((const uint8_t*) tail + (size_t) q * tail_stride);   // {s_gate, s_up, s_down, -}
     g *= s.x;
     u *= s.y;
-    if constexpr (CAP) h[i] = __fmul_rn(__fmul_rn(cg * tanhf(g / cg), 1.0f / (1.0f + expf(-g))), cu * tanhf(u / cu)) * s.z;
-    else h[i] = g / (1.0f + __expf(-g)) * u * s.z;
+    if constexpr (CAP) {
+        const float gc = cg > 0.0f ? cg * tanhf(g / cg) : g;
+        const float uc = cu > 0.0f ? cu * tanhf(u / cu) : u;
+        h[i] = __fmul_rn(__fmul_rn(gc, 1.0f / (1.0f + expf(-g))), uc) * s.z;
+    } else {
+        h[i] = g / (1.0f + __expf(-g)) * u * s.z;
+    }
 }
 
 __global__ void iota_kernel(int32_t* dst, int64_t n) {
@@ -278,11 +288,15 @@ void Context::run(const Product& p, void* stream) {
 
 void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
                              float limit, void* stream, const ClampedTails* tails, bool exact_exp) {
-    (void) exact_exp;
     if (rows <= 0) return;
     const ClampedTails t = tails ? *tails : ClampedTails{};
-    swiglu_clamped_quantize_exact_mmq_q8_1_cuda(gate, up, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, limit,
-                                                t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (cudaStream_t) stream);
+    if (exact_exp) {
+        swiglu_clamped_quantize_exact_mmq_q8_1_cuda(gate, up, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, limit,
+                                                    t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (cudaStream_t) stream);
+    } else {
+        swiglu_clamped_quantize_mmq_q8_1_cuda(gate, up, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, limit,
+                                              t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (cudaStream_t) stream);
+    }
     ck(cudaGetLastError(), "swiglu_clamped_quantize");
 }
 
@@ -335,6 +349,31 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gate_bytes,
     return true;
 }
 
+struct PointArgs {
+    const uint8_t* blob[kGatherGroupMax];
+};
+__global__ void point_group_kernel(PointArgs pa, int first, int n, size_t up_off, size_t down_off, const void** ptrs,
+                                   size_t tail_off, uint8_t* tail_dst) {
+    const int q = first + (int) threadIdx.x;
+    if (q >= n) return;
+    const uint8_t* b = pa.blob[q];
+    ptrs[q] = b;
+    ptrs[kGatherGroupMax + q] = b + up_off;
+    ptrs[2 * kGatherGroupMax + q] = b + down_off;
+    if (tail_dst != nullptr)
+        for (int i = 0; i < 16; ++i) tail_dst[16 * q + i] = b[tail_off + i];
+}
+
+void point_group(const GatherGroup& g, size_t up_off, size_t down_off, const void** ptrs, void* stream, size_t tail_off,
+                 void* tail_dst) {
+    if (g.n <= g.first) return;
+    PointArgs pa{};
+    for (int q = g.first; q < g.n; ++q) pa.blob[q] = g.blob[q];
+    point_group_kernel<<<1, kGatherGroupMax, 0, (cudaStream_t) stream>>>(pa, g.first, g.n, up_off, down_off, ptrs, tail_off,
+                                                                         (uint8_t*) tail_dst);
+    ck(cudaGetLastError(), "point_group");
+}
+
 void gather_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream) {
     q2_kernel<<<blocks(1280LL * 40 + 2560LL * 10), 256, 0, (cudaStream_t) stream>>>(blob, (uint16_t*) gu_dst,
                                                                                          (uint16_t*) d_dst);
@@ -347,7 +386,7 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
     if (form.row_expert == nullptr && (bounds == nullptr || n <= 0)) tail = nullptr;
     const cudaStream_t s = (cudaStream_t) stream;
     const size_t ts = form.tail_stride ? form.tail_stride : sizeof(float4);
-    if (form.gate_softcap > 0.0f)
+    if (form.gate_softcap > 0.0f || form.up_softcap > 0.0f)
         swiglu_kernel<true><<<blocks(rows * n_ff), 256, 0, s>>>(gu, h, rows, n_ff, interleaved, (const float4*) tail, bounds, n,
                                                                 form.gate_softcap, form.up_softcap, form.row_expert, ts);
     else

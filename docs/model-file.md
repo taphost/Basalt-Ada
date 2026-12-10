@@ -14,13 +14,10 @@ not in it.
 
 ```sh
 python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \
-    [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--compat-bf16] [--head-quant TYPE] [--name NAME]
+    [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--compat-bf16] [--name NAME]
 ```
 
-`--help` describes every input. `--compat-bf16` converts GGUF projections stored as BF16 in another type. `--head-quant TYPE` (Q8_0 or Q6_K)
-requantizes `output.weight`, the native head, dequantized from the GGUF's own form: the DFlash2 listed-head fast path reads a Q8_0 plain
-head, and a GGUF often stores it as Q6_K. A head already in the target type is copied untouched, and the change is recorded in
-`meta.conversions.head_quant`. A pack built this way
+`--help` describes every input. `--compat-bf16` converts GGUF projections stored as BF16 in another type. A pack built this way
 without the official tuned drafter is slower than the official file.
 
 Each pack's sections, inputs and converter command are on the page for its model.
@@ -37,9 +34,19 @@ Built from NVIDIA's checkpoint: [DeepSeek packs](model-file/deepseek.md#deepseek
 
 NVFP4, QAD and FP4-Local: [Flash-Next packs](model-file/qwen38-flash-next.md).
 
+EXL3 (converted from an ExLlamaV3 checkpoint): [Flash-Next EXL3 pack](model-file/qwen38-flash-next.md#flash-next-exl3-pack).
+
 ## Qwen3.8-27B pack
 
 Sections, both checkpoints and the `NVFP4_PLANES` tensor type: [Qwen3.8-27B pack](model-file/qwen38-27b.md).
+
+## Qwen3.6-35B-A3B pack
+
+Built from the BF16 checkpoint with GPU-quantized NVFP4 routed experts: [Qwen3.6-35B-A3B pack](model-file/qwen36-35b-a3b.md).
+
+## Qwen4-35B-A3B pack
+
+Sections, the calibrated experts and the int8 dense copy: [Qwen4-35B-A3B pack](model-file/qwen4-35b-a3b.md). The published pack: [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt); how to run it: [guide](models/qwen4-35b-a3b.md).
 
 ## Hy4-flash NVFP4 pack
 

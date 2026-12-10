@@ -35,13 +35,26 @@ const std::unordered_map<uint32_t, uint8_t>& char_to_byte() {
 
 ReplyForm g_reply_form;
 
+// True when a control token's literal text appears in the active tool-call form (so the grammar trie and lazy trigger
+// can match it by bytes). Single-character tokens are excluded so punctuation cannot collide.
+bool in_tool_form(const ToolForm& tf, const std::string& key) {
+    if (key.size() < 2) return false;
+    for (const std::string* s : {&tf.call_open, &tf.call_close, &tf.fn_open, &tf.fn_mid, &tf.fn_close,
+                                 &tf.param_open, &tf.param_mid_text, &tf.param_mid_value, &tf.param_close,
+                                 &tf.text_end, &tf.trigger}) {
+        if (!s->empty() && s->find(key) != std::string::npos) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 void set_reply_form(const ReplyForm& form) { g_reply_form = form; }
 const ReplyForm& reply_form() { return g_reply_form; }
 
-bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
-                     const std::vector<int32_t>& end_ids, PackVocab& out, std::string& err) {
+bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
+                       const std::vector<int32_t>& end_ids, std::vector<std::string>& bytes,
+                       PackVocab& out, std::string& err) {
     std::vector<int8_t> types(n_vocab, -1);
     {
         Scan sc{types_json};
@@ -56,9 +69,14 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
             } while (sc.eat(','));
         }
     }
-    std::vector<std::string> bytes(n_vocab);
+    std::vector<uint8_t> is_end_id(n_vocab, 0);
+    for (int32_t e : end_ids) {
+        if (e >= 0 && (size_t) e < n_vocab) is_end_id[(size_t) e] = 1;
+    }
+    bytes.assign(n_vocab, std::string());
     out.think_open = out.think_close = out.block_header = out.answer_open = -1;
     const ReplyForm& form = reply_form();
+    const ToolForm& tform = tool_form();
     const bool blocks = !form.header.empty();
     const auto& to_byte = char_to_byte();
     Scan sc{vocab_json};
@@ -71,18 +89,21 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
             if (id < 0 || (size_t) id >= n_vocab) continue;
             const int ty = types[(size_t) id];
             std::string& b = bytes[(size_t) id];
-            if (blocks && (ty == 3 || ty == 4)) {   // a reply of blocks: its tokens may be control tokens
-                if (key == form.header) out.block_header = (int32_t) id;
+            if (ty == 3 || ty == 4) {   // thinking and block markers may be control or user-defined added tokens
+                if (blocks && key == form.header) out.block_header = (int32_t) id;
                 else if (key == form.think_open) out.think_open = (int32_t) id;
                 else if (key == form.think_close) out.think_close = (int32_t) id;
-                else if (key == form.answer_open) out.answer_open = (int32_t) id;
+                else if (blocks && key == form.answer_open) out.answer_open = (int32_t) id;
             }
-            if (ty == 3 || ty == 5 || ty == 6) continue;   // control, unused and byte entries never appear as text
+            if (ty == 5 || ty == 6) continue;   // unused and byte entries never appear as text
+            if (ty == 3) {
+                // Control tokens referenced by the active tool form keep their literal text so tool grammars and
+                // triggers can match them; turn-ending control tokens stay non-text.
+                if (!is_end_id[(size_t) id] && in_tool_form(tform, key)) b = key;
+                continue;
+            }
             if (ty == 4) {
                 b = key;   // an added token keeps its literal text
-                if (blocks) continue;
-                if (key == form.think_open) out.think_open = (int32_t) id;
-                else if (key == form.think_close) out.think_close = (int32_t) id;
                 continue;
             }
             for (size_t i = 0; i < key.size();) {
@@ -94,10 +115,22 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
         } while (sc.eat(','));
     }
     if (!sc.eat('}')) { err = "vocab.json: unterminated"; return false; }
+    return true;
+}
+
+bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
+                     const std::vector<int32_t>& end_ids, PackVocab& out, std::string& err) {
+    std::vector<std::string> bytes;
+    if (!decode_pack_bytes(vocab_json, types_json, n_vocab, end_ids, bytes, out, err)) return false;
+    const ReplyForm& form = reply_form();
+    const bool blocks = !form.header.empty();
     std::vector<int32_t> ends = end_ids;
     if (blocks && (out.block_header < 0 || out.think_close < 0))   // not this vocabulary's form: no thinking known
         out.think_open = out.think_close = out.block_header = out.answer_open = -1;
-    if (out.block_header >= 0 && std::find(ends.begin(), ends.end(), out.think_close) == ends.end())
+    // When the block end is also a literal tool-form delimiter, keep it out of Vocab::end_ids so tool grammars can
+    // match it in the trie; Guard gates it directly during block-answer phases.
+    if (out.block_header >= 0 && bytes[(size_t) out.think_close].empty() &&
+        std::find(ends.begin(), ends.end(), out.think_close) == ends.end())
         ends.push_back(out.think_close);   // the answer block's end: allowed where the grammar can end
     out.vocab = std::make_shared<const Vocab>(std::move(bytes), std::move(ends));
     return true;
@@ -110,9 +143,9 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     state_ = {};
     RequestGrammar rg = grammar_from_request(grammar_json, err);
     if (!err.empty()) return false;
-    // A reply of blocks that may not think, outside a grammar that holds the block structure: the guard only keeps the
-    // thinking block from opening.
-    ban_think_ = pv_.block_header >= 0 && !rg.think;
+    // A reply that may not think, outside a grammar that holds the block structure: the guard only keeps the thinking
+    // block from opening.
+    ban_think_ = (pv_.block_header >= 0 || pv_.think_open >= 0) && !rg.think;
     call_names_ = rg.call_names;
     must_call_ = rg.must_call;
     first_mask_.clear();
@@ -130,16 +163,23 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     // A reply of blocks under a grammar from the first answer token: thinking blocks, then the answer block. A lazy
     // grammar (tool calls) finds its own start.
     state_.blocks = pv_.block_header >= 0 && !rg.triggers.lazy();
+    const bool has_header_text = pv_.block_header >= 0 && (size_t) pv_.block_header < pv_.vocab->size() &&
+                                 !pv_.vocab->bytes(pv_.block_header).empty();
+    if (state_.blocks && has_header_text && state_.st.allows(pv_.vocab->bytes(pv_.block_header), pv_.block_header)) {
+        state_.header_starts_call = true;
+    } else if (!state_.blocks && state_.after_header && has_header_text) {
+        state_.st.accept(pv_.vocab->bytes(pv_.block_header), pv_.block_header);
+    }
     allow_think_ = rg.think;
     ban_think_ = ban_think_ && !state_.blocks;   // a grammar of blocks bans thinking through its phases
     state_.phase = state_.blocks ? Phase::between : Phase::answer;
     // generation starts inside a thinking block when the prompt's last think tag opens one (a reply of blocks: after
-    // the prompt's last block marker)
+    // the prompt's last block marker), unless thinking is off: then the grammar holds the reply from its first token
     state_.thinking = false;
     for (size_t i = n_prompt; i-- > 0;) {
         const int64_t t = prompt[i];
         if (t == pv_.think_close) break;
-        if (t == pv_.think_open) { state_.thinking = true; break; }
+        if (t == pv_.think_open) { state_.thinking = rg.think; break; }
         if (state_.blocks && t == pv_.block_header) { state_.phase = Phase::opened; break; }
         if (state_.blocks && t == pv_.answer_open) { state_.phase = Phase::answer; break; }
     }
@@ -215,7 +255,13 @@ bool Guard::feed_state(State& s, int32_t token) const {
         if (s.phase == Phase::opened) {
             if (token == pv_.think_open && allow_think_) { s.thinking = true; return accept_ok(); }
             if (token == pv_.answer_open) { s.phase = Phase::answer; return accept_ok(); }
-            // else the answer's first text, right after the header
+            // else the answer's first text, or a tool call starting right after the header
+        }
+        if (token == pv_.block_header) return false;
+        if (token == pv_.think_close) {
+            if (s.st.active() && !s.st.allows_end()) return false;
+            s.phase = Phase::done;   // the answer block ended
+            return accept_ok();
         }
     }
     const auto& ends = pv_.vocab->end_ids();
@@ -228,12 +274,25 @@ bool Guard::feed_state(State& s, int32_t token) const {
     const std::string& b = pv_.vocab->bytes(token);
     if (b.empty()) {
         if (s.st.active()) return false;   // a control token is not text
+        // A non-text control token (such as a block content tag) breaks any partial trigger prefix in tail_.
         s.st.reset();
         return accept_ok();
     }
-    if (!s.st.accept(b, token)) return false;
-    if (s.blocks) s.phase = Phase::answer;
-    return accept_ok();
+    if (s.st.accept(b, token)) {
+        if (s.blocks) s.phase = Phase::answer;
+        return accept_ok();
+    }
+    if (s.blocks && s.phase == Phase::opened && s.header_starts_call) {
+        GrammarState cs = s.st.clone();
+        if (cs.accept(pv_.vocab->bytes(pv_.block_header), pv_.block_header) && cs.accept(b, token)) {
+            s.st = std::move(cs);
+            s.blocks = false;
+            s.header_starts_call = false;
+            s.phase = Phase::answer;
+            return accept_ok();
+        }
+    }
+    return false;
 }
 
 int Guard::propose_from(State& cur, int max_add, int32_t* out) const {
@@ -397,7 +456,7 @@ bool Guard::mask_bits(const std::vector<float>& user_bias, bool use_cache, const
     } else if (ban_think_) {
         if (has_grammar_) copy_st_bits();
         else fill_all();
-        if (state_.after_header && (text_only_ || !call_names_.empty())) {
+        if (state_.after_header && (text_only_ || !call_names_.empty()) && !(has_grammar_ && state_.st.active())) {
             mask_bits_.assign(n_words, 0u);
             if (!must_call_) allow(pv_.answer_open);
             if (!text_only_) {
@@ -424,9 +483,22 @@ bool Guard::mask_bits(const std::vector<float>& user_bias, bool use_cache, const
         bits = mask_bits_.data();
     } else {
         copy_st_bits();
-        if (state_.blocks && state_.phase == Phase::opened) {   // the grammar's first text, or a block's tag
-            allow(pv_.answer_open);
-            if (allow_think_) allow(pv_.think_open);
+        if (state_.blocks && state_.phase == Phase::opened && state_.header_starts_call) {
+            GrammarState cs = state_.st.clone();
+            if (cs.accept(pv_.vocab->bytes(pv_.block_header), pv_.block_header)) {
+                std::vector<uint32_t> call_scratch;
+                const uint32_t* call_bits = cs.fill_bitmask_view(*pv_.vocab, call_scratch, use_cache);
+                for (size_t w = 0; w < n_words; ++w) mask_bits_[w] |= call_bits[w];
+            }
+        }
+        if (state_.blocks) {
+            forbid(pv_.block_header);
+            if (state_.st.allows_end()) allow(pv_.think_close);
+            else forbid(pv_.think_close);
+            if (state_.phase == Phase::opened) {   // the grammar's first text, or a block's tag
+                allow(pv_.answer_open);
+                if (allow_think_) allow(pv_.think_open);
+            }
         }
         bits = mask_bits_.data();
     }
@@ -492,8 +564,14 @@ Redraw Guard::redraw(const std::vector<float>& user_bias, const DrawFn& draw, co
             const size_t id = (w << 5) | b;
             if (id >= n) break;
             if (has_user) lg[id] += user_bias[id];
-            if (lg[id] > -INFINITY && lg[id] < INFINITY) cand.push_back((uint32_t) id);   // not -inf, not nan
+            if (lg[id] > -INFINITY) cand.push_back((uint32_t) id);   // finite or +inf (not -inf, not nan)
         }
+    }
+    if (cand.empty()) {
+        basalt::log::error("basalt grammar", "every allowed token has a non-finite logit (%s); the reply ends",
+                           describe().c_str());
+        on_ = false;
+        return done(Redraw::dead);
     }
     const size_t k = std::min<size_t>(cand.size(), 8);
     std::partial_sort(cand.begin(), cand.begin() + (std::ptrdiff_t) k, cand.end(),

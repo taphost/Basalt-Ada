@@ -1,4 +1,4 @@
-﻿// src/kernels/cpu/iq1_avx2_vnni.cpp - iq1_avx2_rows.inc built for AVX-VNNI + BMI2 (vpdpbusd + pdep grid index).
+// src/kernels/cpu/iq1_avx2_vnni.cpp - iq1_avx2_rows.inc built for AVX-VNNI + BMI2 (vpdpbusd + pdep grid index).
 // Only called behind cpu_avxvnni_ok().
 #include "basalt/kernels/cpu/iq1_avx2.hpp"
 

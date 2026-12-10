@@ -31,6 +31,21 @@ int main() {
     check(small.pool > 0 && small.pinned == 0, "a part too small to pool is not locked");
     check(checkpoint_blocks(63 * MiB, {63 * MiB}, 100 * MiB, 1, 1).pool == 0, "a limit under two checkpoints: no pool");
     check(checkpoint_blocks(63 * MiB, {63 * MiB}, 4096 * MiB, 0, 1).pinned == 0, "checkpoints off");
+    // the serve start's top-up: the load's blocks counted in its own (larger) checkpoints, the rest at that size
+    const CheckpointBlocks solo = checkpoint_blocks(63 * MiB, {60 * MiB}, 4096 * MiB, 1, 0);
+    const uint64_t sb = 63 * MiB + 4108;
+    const size_t serve_pool = basalt::program::conv_cache::pool_checkpoints(4096 * MiB, sb, 1, 4);
+    const uint64_t have = solo.pinned / sb;
+    check(checkpoint_topup(solo.pinned, sb, 4096 * MiB, 1, 4) == (serve_pool + 1 - have) * sb && have < solo.keep,
+          "the top-up is in the serve's checkpoint size, the load's smaller blocks counted in it");
+    check(checkpoint_topup(1ull << 40, sb, 4096 * MiB, 1, 4) == 0, "a load that holds them all: no top-up");
+    check(checkpoint_topup(0, sb, 100 * MiB, 1, 4) == 0, "a limit under two checkpoints: no pool, no top-up");
+    // a layer split: the load holds every stage's part, the serve's checkpoint is the first card's running state alone
+    const CheckpointBlocks split_solo = checkpoint_blocks(60 * MiB, {30 * MiB, 30 * MiB}, 100 * MiB, 1, 0);
+    const uint64_t first = 30 * MiB + 4108;
+    check(checkpoint_topup(split_solo.pinned, first, 100 * MiB, 1, 4) > 0 &&
+              checkpoint_topup(split_solo.pinned, 60 * MiB + 4108, 100 * MiB, 1, 4) == 0,
+          "a split under a binding limit: the first card's checkpoints fit a pool the stages' sum would not");
 
     // the experts: 3000 MiB of them, a profile of 1 MiB blobs that covers them all, 2000 MiB of cache room
     PinFacts base;
@@ -95,6 +110,11 @@ int main() {
     tight.checkpoints = 1500 * MiB;
     const PinBytes tb = pinned_after_cache(tight);
     check(tb.checkpoints == 1500 * MiB && tb.experts == 500 * MiB, "tight RAM: the pool is reserved first, the copy takes the rest");
+    PinFacts topup = tight;
+    topup.checkpoint_topup = 800 * MiB;
+    const PinBytes ub = pinned_after_cache(topup);
+    check(ub.checkpoints == 2300 * MiB && ub.experts == 500 * MiB,
+          "the slots' top-up is mapped too, but takes only the RAM the copy leaves");
     PinFacts peer = base;
     peer.peer_exclusive = true;
     peer.peer_room = 300 * MiB;

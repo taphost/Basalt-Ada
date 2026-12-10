@@ -43,31 +43,40 @@ struct ModelGeometry {
     int64_t head_dim = 256;
     int64_t idx_q_heads = 4;
     int64_t idx_key_dim = 128;
+    int64_t idx_top_k = 2048;      ///< the indexer's budget in cells (a whole number of blocks)
+    int64_t idx_block = 4;         ///< cells pooled into one indexer key
+    int64_t n_rot = 64;            ///< rotated dims of an attention head (and of the indexer head)
 
     // gated residual, on every layer
     int64_t hc = 4;
     int64_t hc_lr = 320;
+    /// The forms the pack's weights are in (from its sections, not its metadata): the prompt path's readers follow them.
+    bool native_dense = false;   ///< the dense projections are native GGUF blocks (no int8 copy)
+    bool hc_bf16 = false;        ///< the hyper-connection matrices are BF16 (no int8 or FP8 copy)
 
     // MoE, on every layer
-    int64_t n_expert = 512;
-    int64_t n_expert_used = 10;
+    int64_t n_expert = 512;   ///< 0: a dense model
     int64_t n_ff = 640;
+    int64_t n_expert_used = 10;   ///< experts the router picks per token (`expert_used_count`; a dense model keeps the default, unused)
+    /// A dense model has no routed experts (`qwen4exp.expert_count` absent or 0): each layer's feed-forward is a gated MLP, `ffn_gate`,
+    /// `ffn_up` and `ffn_down`, of width `n_ff` (`qwen4exp.feed_forward_length`).  A MoE model's `n_ff` is its experts' (and the shared
+    /// expert's) width.  Nothing of the expert machinery (tiers, cache, pool, peers, profile, the experts section) exists for a dense one.
+    bool dense() const { return n_expert == 0; }
+    int64_t ffn_width() const { return n_ff; }   ///< the width of the gated MLP a layer runs besides its routed experts
+    bool norm_topk = true;         ///< the router's ten weights are renormalised to sum to one (`expert_weights_norm`)
 
-    // PLE (Engram)
-    int64_t ple_head_dim = 160;
+    bool gdn_gate_silu = false;    ///< the GDN output gate is silu(z); false: sigmoid(z) (`ssm.output_gate_activation`)
+
+    // per-layer embeddings (PLE): the layer it feeds, the table's row width and the id that ends a document
+    int64_t ple_layer = 1;
+    int64_t ple_dim = 160;
+    int64_t ple_eos = 248044;
 
     int64_t hc_dim() const { return hc * n_embd; }
-    bool dense() const { return n_expert <= 0; }
     /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.
     int64_t n_qsa_layers() const { return n_layers / qsa_interval; }
     int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
-    /// S2 (Q2_0) single-expert blob size for MTP / canonical S2 experts.
-    uint64_t s2_blob_bytes() const { return 3ull * ((uint64_t) n_embd * (uint64_t) n_ff * 18ull / 64ull); }
 };
-
-/// Active model geometry for the loaded qwen4exp model (defaults to Flash-Next 2560/48/640/10).
-const ModelGeometry& active_geometry();
-void set_active_geometry(const ModelGeometry& g);
 
 /// True for the full-attention layers.  the model definition gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and this is the first of the two.

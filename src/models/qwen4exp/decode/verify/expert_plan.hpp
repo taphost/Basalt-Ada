@@ -88,7 +88,7 @@ struct DecMoe {
     size_t pin_stride = 0;
     int pin_i = 0;
     static constexpr int kPinSlots = 8;
-    std::vector<uint32_t> put_i;             ///< dm_sync: the entries that changed
+    std::vector<uint32_t> put_i;             ///< dm_sync: the peer entries that changed
 };
 
 }  // namespace basalt::core

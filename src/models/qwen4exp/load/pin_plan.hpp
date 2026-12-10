@@ -38,6 +38,17 @@ inline CheckpointBlocks checkpoint_blocks(uint64_t checkpoint_bytes, const std::
     return b;
 }
 
+/// The checkpoint blocks a serve start locks beyond the load's: it counts the `held` bytes the load reserved in
+/// checkpoints of its own size (`serve_bytes`, a running state with its head) and locks the rest of its pool and the
+/// save's block at that size.  The most it maps: the RAM it finds may hold fewer.
+inline uint64_t checkpoint_topup(uint64_t held, uint64_t serve_bytes, uint64_t limit, int64_t prompt_cache, int64_t slots) {
+    if (serve_bytes == 0) return 0;
+    const size_t pool = basalt::program::conv_cache::pool_checkpoints(limit, serve_bytes, prompt_cache, slots);
+    if (pool < 2) return 0;
+    const uint64_t have = held / serve_bytes;
+    return pool + 1 > have ? (pool + 1 - have) * serve_bytes : 0;
+}
+
 /// What a start knows when it sizes the cache, for the bytes it will lock after.
 struct PinFacts {
     // the resident RAM copy of the experts (--resident-experts), and whether its pages are locked
@@ -55,7 +66,8 @@ struct PinFacts {
     bool ram_known = false;
     uint64_t pinnable = 0;         // the RAM that can be locked
     uint64_t ram_reserve = 0;      // the RAM the tiers leave free
-    uint64_t checkpoints = 0;      // the checkpoint pool's locked bytes (checkpoint_blocks), reserved before the copy
+    uint64_t checkpoints = 0;      // the solo chain's checkpoint blocks (checkpoint_blocks), reserved before the copy
+    uint64_t checkpoint_topup = 0; // the slots' further checkpoint blocks, which the serve start locks from the RAM the copy leaves
 };
 
 struct PinBytes {
@@ -77,11 +89,11 @@ inline uint64_t blob_sum(const std::vector<int64_t>& blobs, size_t from, size_t 
 /// The RAM copy's locked bytes are the experts no GPU tier holds at the start (the profile's hottest, as far as each
 /// tier's room goes; none without a profile), plus those of the cache's last slots, which the prompt path (as many as it
 /// may borrow) and the elastic KV (the slots within its bytes) take back, within the RAM the copy may take after the
-/// checkpoint pool; 0 when the experts stay in the file or the copy is not locked.  The checkpoint pool is locked
-/// whatever the experts do.
+/// solo chain's checkpoint blocks; 0 when the experts stay in the file or the copy is not locked.  The checkpoint pool
+/// (the solo chain's blocks and the slots' top-up) is locked whatever the experts do.
 inline PinBytes pinned_after_cache(const PinFacts& f) {
     PinBytes b;
-    b.checkpoints = f.checkpoints;
+    b.checkpoints = f.checkpoints + f.checkpoint_topup;
     if (!f.experts_in_ram || !f.pin) return b;
     auto less = [](uint64_t a, uint64_t c) { return a > c ? a - c : 0; };
     const auto& bl = f.profile_blobs;

@@ -45,6 +45,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -133,12 +134,11 @@ private:
 model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DsparkWeights>& out);
 
 /// The device bytes a session's drafter holds of its own (its rings and its steps' scratch; 0 without a drafter), the shared
-/// tap and its full layers' caches aside. When `bounded_full` is true, full layers use bounded rings sized for `context`.
-uint64_t dspark_session_bytes(const Pack& pack, int64_t context = 0, bool bounded_full = false);
+/// tap and its full layers' caches aside.
+uint64_t dspark_session_bytes(const Pack& pack);
 /// The KV pool bytes the drafter's full layers of one session take at `positions` positions, each cache's allocation
-/// granules of `gran` bytes counted whole (0 for a drafter without per-position cells or when `bounded_full` is true);
-/// `int8`: its full layers' int8 caches.
-uint64_t dspark_pool_bytes(const Pack& pack, int64_t positions, uint64_t gran, bool int8, bool bounded_full = false);
+/// granules of `gran` bytes counted whole (0 for a drafter without per-position cells); `int8`: its full layers' int8 caches.
+uint64_t dspark_pool_bytes(const Pack& pack, int64_t positions, uint64_t gran, bool int8);
 /// The tap of `tap_rows` rows: the target's features of a call's rows, which every session's commit reads (one shared).
 uint64_t dspark_tap_bytes(int tap_rows);
 
@@ -156,9 +156,8 @@ public:
     /// `tap`: the shared tap of `tap_rows` rows (dspark_tap_bytes). The full layers' caches reserve the context and back
     /// nothing at start, growing with the target's (ensure).
     /// `int8`: the full layers' K and V by the int8 cache's quantization rule (with --kv int8), in the drafter's own dense layout; the rings stay fp16.
-    /// `bounded_full`: cap any non-SWA layer at a fixed ring (kDsFullCapZha) so long contexts fit in small VRAM.
     bool init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, float* tap, const std::string& dump,
-              bool int8, std::string& err, bool bounded_full = false);
+              bool int8, std::string& err);
     bool on() const { return w_ != nullptr || df2_ != nullptr; }
     bool dumping() const { return dump_ != nullptr; }
     /// The tap slot visit `visit` fills with its input rows, or -1.
@@ -188,8 +187,21 @@ public:
     void commit_prompt(const int32_t* pos_d, int rows, basalt::prefill::mmq::Context& mmq, const PromptScratch& s, void* stream);
     /// The host's record of the same rows (outside a captured forward).
     void note(int64_t pos0, int rows);
-    model::Result draft_begin(int32_t anchor, int64_t pos, int n, void* stream);
+    model::Result draft_begin(int32_t anchor, int64_t pos, int n, void* stream, const DsDrawMeta* draw = nullptr);
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const model::ModelSession::DraftNeed& need, void* stream);
+    /// Longest prefix [0..k) of `drafts[0..n)` that matches the last completed stochastic draft block.
+    int drawn_prefix(const int32_t* drafts, int n) const {
+        if (!drawn_active_ || n <= 0 || drawn_n_ <= 0 || !ids_h_) return 0;
+        const int lim = std::min(n, drawn_n_);
+        int k = 0;
+        while (k < lim && ids_h_[k] == drafts[k]) ++k;
+        return k;
+    }
+    /// Whether the last completed solo draft block was drawn stochastically and matches `drafts[0..n)`.
+    bool drawn_ready(const int32_t* drafts, int n) const { return n > 0 && drawn_prefix(drafts, n) == n; }
+    const int32_t* ids_dev() const { return ids_d_; }
+    const int32_t* q_ids_dev() const { return q_ids_d_; }
+    const float* q_p_dev() const { return q_p_d_; }
     /// Conversations: the sliding-window layers' rings and the Markov feature ring are running state, the full layers' cells go with the target's.
     size_t running_bytes() const;
     void running_state(int64_t pos, bool save, core::RunningState& st) const;
@@ -216,7 +228,6 @@ private:
         uint16_t *k = nullptr, *v = nullptr;   ///< fp16 [cap][kv heads][head width], position p at cell p % cap
         basalt::kernels::KvInt8 q8;            ///< or the int8 cache (`q8.k` set; `k`, `v` null)
         int64_t cap = 0;
-        int64_t window = 0;
         bool ring = false;
     };
     void* dev(size_t bytes, bool& ok);
@@ -225,6 +236,8 @@ private:
     void count_backed();                    ///< backed_cells_ from the elastic caches
     void stage(int k, int n, void* stream);
     bool stage_graph(int k, int n, void* stream);
+    void stage_tail(int i0, int n_end, void* stream);
+    bool stage_tail_graph(int i0, int n_end, void* stream);
     const DsparkWeights* w_ = nullptr;
     std::unique_ptr<Dflash2Hook> df2_;
     std::vector<void*> allocs_, pinned_;
@@ -261,9 +274,15 @@ private:
     int32_t* ids_h_ = nullptr;
     // the block's stages as graphs: the layers' (by layer), the last with the head (by drafts)
     int32_t *meta_h_ = nullptr, *meta_d_ = nullptr;   ///< {anchor, position} of the block, pinned and on the device
+    DsDrawMeta *draw_meta_h_ = nullptr, *draw_meta_d_ = nullptr;   ///< per-block stochastic draft params, pinned and on device
+    int32_t* q_ids_d_ = nullptr;            ///< [kDsDrafts][kDsQMax] proposal token ids for stochastic verification
+    float* q_p_d_ = nullptr;                ///< [kDsDrafts][kDsQMax] proposal probabilities for stochastic verification
+    bool drawn_active_ = false;
+    int drawn_n_ = 0;
     float* frc_ = nullptr;                  ///< the Markov head's context of the block (block inputs copy it)
     cudaGraphExec_t g_stage_[kDsMaxLayers] = {};
     cudaGraphExec_t g_head_[kDsBlock] = {};
+    cudaGraphExec_t g_head_tail_[kDsBlock] = {};
     bool graphs_ = true;
     float* conf_h_ = nullptr;
     // the host's record: positions [lo_, hi_) have their context in the caches; a block is in flight

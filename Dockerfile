@@ -5,11 +5,11 @@
 #
 # Build from the repository root:
 #   docker build -t basalt .
-#   docker build --build-arg CUDA_ARCH=120 -t basalt .   (Blackwell)
 #
-# Defaults to NVIDIA Ada Lovelace (sm_89). Pass --build-arg CUDA_ARCH=120 for
-# Blackwell, or --build-arg BASALT_MODELS=... to build a subset of models.
-# Building needs no GPU: nothing runs CUDA during the build.
+# The host needs an NVIDIA Blackwell GPU (compute capability 12.0) and a driver
+# of the R580 branch or newer. The GPU reaches the container through the NVIDIA
+# container runtime. Building needs no GPU: the engine is compiled for sm_120
+# with no device present, and nothing runs CUDA during the build.
 #
 # The tree inside the image is a release archive's, with the venv already
 # installed: bin/, serve/, tools/, data/ and .venv/ under one top directory. A
@@ -31,18 +31,19 @@ ARG CUDA_TAG=13.4.3
 # ------------------------------------------------------------------ build stage
 FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 
-ARG CUDA_ARCH=89
+# Models built into the image (cmake -DBASALT_MODELS): "all" builds every model; a semicolon list of
+# architecture ids from BASALT_BUILTIN_MODELS (see cmake/models.cmake) builds only those, for hosts that serve a subset.
 ARG BASALT_MODELS=all
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates cmake python3 python3-venv \
+        ca-certificates cmake git python3 python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt
 COPY . /opt/basalt/
 
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH} -DBASALT_MODELS=${BASALT_MODELS} \
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
     && cmake --build build -j"$(nproc)" \
     && python3 -m venv .venv \
     && .venv/bin/pip install --no-cache-dir -r requirements.txt
@@ -51,10 +52,11 @@ RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=${
 FROM nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
 
 # The base already carries the CUDA runtime and cuBLAS, the only CUDA libraries
-# the engine links. python3 is what the venv's python points at.
+# the engine links. python3 is what the venv's python points at; the FFmpeg
+# libraries are loaded at run time for video input.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates python3 \
+        ca-certificates libavcodec60 libavformat60 libavutil58 libswscale7 python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt

@@ -3,8 +3,6 @@
 #include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/expert_plan.cuh"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/q8_1_fm.cuh"
-#include "basalt/kernels/route_lossy.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "prep.cuh"
 
@@ -13,7 +11,6 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <cstdlib>
 #include <stdexcept>
 
 namespace basalt::models::inkling2 {
@@ -29,8 +26,6 @@ void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
 }
-
-__device__ __forceinline__ uint64_t u64_min(uint64_t a, uint64_t b) { return a < b ? a : b; }
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -376,18 +371,6 @@ __global__ void attn_gate_kernel(const float* __restrict__ attn, const float* __
         make_float4(a.x * sigmoidf_(g.x), a.y * sigmoidf_(g.y), a.z * sigmoidf_(g.z), a.w * sigmoidf_(g.w));
 }
 
-__global__ void __launch_bounds__(32) attn_gate_q8_1_kernel(const float* __restrict__ attn, const float* __restrict__ yq,
-                                                            int64_t yq_ld, bk::Q81Fm* __restrict__ xq) {
-    constexpr int kOutCols = kHeads * kHeadDim;
-    constexpr int kBlocks = kOutCols / 32;
-    const int r = blockIdx.y, blk = blockIdx.x, lane = threadIdx.x;
-    const int c = blk * 32 + lane;
-    const float a = attn[(size_t) r * kOutCols + c];
-    const float g = yq[(size_t) r * yq_ld + kOffGate + c];
-    const float v = a * sigmoidf_(g);
-    bk::q8_1_store_fm(v, xq, (size_t) r * kBlocks + blk, lane);
-}
-
 constexpr int kPostConvThreads = 192;
 constexpr int kPostConvTile = 32;
 static_assert(kWidth % (4 * kPostConvThreads) == 0, "kWidth splits into float4 blocks for post_conv");
@@ -463,8 +446,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_cpu_ring_kernel(const int32_
     if (threadIdx.x < kRingWords) ram_rows[threadIdx.x] = 0ull;
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += kRingThreads) {
-        const int e = ids[i];
-        if (e >= 0 && !blobs[e]) {
+        if (!blobs[ids[i]]) {
             const int r = i / k;
             atomicOr(&ram_rows[r >> 6], 1ull << (r & 63));
         }
@@ -530,7 +512,7 @@ __global__ void __launch_bounds__(kMergeThreads) moe_cpu_merge_kernel(const int3
                                                                       uint32_t* __restrict__ tally, CpuBell* bell,
                                                                       const uint32_t* seq) {
     const int p = blockIdx.x, e = ids[p];
-    if (e < 0 || blobs[e]) return;
+    if (blobs[e]) return;
     if (bell) {   // the pool's rows land in mapped memory while this waits
         __shared__ uint32_t taken;
         if (threadIdx.x == 0) {
@@ -545,31 +527,24 @@ __global__ void __launch_bounds__(kMergeThreads) moe_cpu_merge_kernel(const int3
 }
 
 constexpr int kAheadBlocks = 32;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 constexpr uint64_t kAheadStep = 128 << 10;
-#else
-constexpr uint64_t kAdaAheadMaxBytes = 16ull << 20;   // cap Ada L2 read-ahead below 16 MiB (48 MiB L2 on RTX 4070 SUPER)
-#endif
-// On sm_90+, block b issues 32 KiB cp.async.bulk.prefetch.L2.global steps; on Ada/Ampere, 256 threads/block issue 4x unrolled __ldcg loads.
-__global__ void
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    __launch_bounds__(32)
-#else
-    __launch_bounds__(256)
-#endif
-    expert_read_ahead_kernel(const unsigned long long* __restrict__ blobs, const int32_t* __restrict__ n, uint64_t bytes) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+// Block b requests steps b, b + blocks, ... of the blobs' first `bytes` laid end to end, 32 KiB at a time, then reads the
+// step's last 16 bytes, so each block keeps one step in flight.
+__global__ void __launch_bounds__(32) expert_read_ahead_kernel(const unsigned long long* __restrict__ blobs, const int32_t* __restrict__ n,
+                                                               uint64_t bytes) {
     if (threadIdx.x != 0) return;
     const uint64_t total = (uint64_t) *n * bytes;
     uint32_t acc = 0;
     for (uint64_t o0 = (uint64_t) blockIdx.x * kAheadStep; o0 < total; o0 += (uint64_t) gridDim.x * kAheadStep) {
-        const uint64_t o1 = u64_min(o0 + kAheadStep, total);
+        const uint64_t o1 = min(o0 + kAheadStep, total);
         const char* last = nullptr;
         for (uint64_t o = o0; o < o1;) {
             const uint64_t i = o / bytes, ro = o - i * bytes;
-            const uint64_t take = u64_min(u64_min(o1 - o, bytes - ro), 32768ull);
+            const uint64_t take = min(min(o1 - o, bytes - ro), (uint64_t) 32768);
             const char* src = (const char*) blobs[i] + ro;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
+#endif
             last = src + take - 16;
             o += take;
         }
@@ -577,34 +552,6 @@ __global__ void
         acc ^= w.x ^ w.y ^ w.z ^ w.w;
     }
     if (acc == 0x9e3779b9u && total == 1) asm volatile("" ::"r"(acc));   // keeps the reads
-#else
-    const int nb = *n;
-    if (nb <= 0) return;
-    const uint64_t raw_total = (uint64_t) nb * bytes;
-    const uint64_t total = raw_total < kAdaAheadMaxBytes ? raw_total : kAdaAheadMaxBytes;
-    const uint64_t n16 = total >> 4;
-    const uint64_t n16_blob = bytes >> 4;
-    if (n16 == 0 || n16_blob == 0) return;
-    const uint64_t T = (uint64_t) gridDim.x * blockDim.x;
-    uint32_t acc = 0;
-    for (uint64_t c = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x; c < n16; c += 4 * T) {
-        uint4 v[4];
-#pragma unroll
-        for (int u = 0; u < 4; ++u) {
-            const uint64_t idx = c + (uint64_t) u * T;
-            if (idx < n16) {
-                const uint64_t bi = idx / n16_blob;
-                const uint64_t ro = (idx - bi * n16_blob) << 4;
-                v[u] = __ldcg(reinterpret_cast<const uint4*>((const char*) blobs[bi] + ro));
-            } else {
-                v[u] = make_uint4(0, 0, 0, 0);
-            }
-        }
-#pragma unroll
-        for (int u = 0; u < 4; ++u) acc ^= v[u].x ^ v[u].y ^ v[u].z ^ v[u].w;
-    }
-    if (acc == 0x9e3779b9u && total == 1) asm volatile("" ::"r"(acc));
-#endif
 }
 
 // Every block loads its share of the experts' first `bytes`, 16 bytes a thread at a time, four loads in flight.
@@ -619,7 +566,7 @@ __global__ void __launch_bounds__(kPrefetchThreads) expert_prefetch_kernel(const
         for (int i = 0; i < n; ++i) {
             bool seen = false;
             for (int j = 0; j < i; ++j) seen |= ids[j] == ids[i];
-            if (ids[i] >= 0 && !seen && blobs[ids[i]]) addr[m++] = blobs[ids[i]];   // 0: in RAM, the CPU's
+            if (!seen && blobs[ids[i]]) addr[m++] = blobs[ids[i]];   // 0: in RAM, the CPU's
         }
         nu = m;
     }
@@ -706,14 +653,6 @@ void attn_gate(const float* attn, const float* yq, int rows, float* out, void* s
     check("attn_gate");
 }
 
-void attn_gate_q8_1(const float* attn, const float* yq, int rows, void* xq, void* stream, int64_t yq_ld) {
-    if (rows <= 0) return;
-    constexpr int kBlocks = (kHeads * kHeadDim) / 32;
-    attn_gate_q8_1_kernel<<<dim3(kBlocks, (unsigned) rows), 32, 0, (cudaStream_t) stream>>>(
-        attn, yq, yq_ld, static_cast<bk::Q81Fm*>(xq));
-    check("attn_gate_q8_1");
-}
-
 void post_conv(const float* x, const int32_t* pos, const float* taps, float* ring, const float* add, int rows, float* out,
                void* stream) {
     if (rows <= 0) return;
@@ -730,10 +669,7 @@ __global__ void heat_fold_kernel(const int32_t* __restrict__ ids, const int32_t*
     const int v = blockIdx.x;
     const int32_t* vid = ids + (size_t) v * row_stride * k;
     uint32_t* t = tally + (size_t) layer[v] * n_expert;
-    for (int i = threadIdx.x; i < rows * k; i += blockDim.x) {
-        const int e = vid[i];
-        if (e >= 0) atomicAdd(t + e, 1u);
-    }
+    for (int i = threadIdx.x; i < rows * k; i += blockDim.x) atomicAdd(t + vid[i], 1u);
 }
 
 void heat_fold(const int32_t* ids, const int32_t* layer, int visits, int row_stride, int rows, int k, int n_expert,
@@ -766,19 +702,6 @@ void moe_cpu_merge(const int32_t* ids, int rows, int k, const unsigned long long
     check("moe_cpu_merge");
 }
 
-bool expert_read_ahead_enabled() {
-#if BASALT_CUDA_CC >= 90
-    return true;
-#else
-    // On < sm_90 (no cp.async.bulk.prefetch.L2.global), L2 streaming read-ahead contends with active MMVQ; skip by default.
-    static const bool enabled = []() {
-        const char* v = std::getenv("BASALT_ADA_READAHEAD");
-        return v && std::string(v) == "1";
-    }();
-    return enabled;
-#endif
-}
-
 // Every 16 bytes of [p, p + bytes) read once through L2 (not L1), so the range has passed through L2 when the kernel ends;
 // later traffic can still evict it. The loads fold into one word per thread, stored (atomically, so any number of threads
 // may) only when it equals a fixed constant, so they are kept.
@@ -798,14 +721,15 @@ void l2_fill(const void* p, uint64_t bytes, int blocks, uint32_t* sink, void* st
 }
 
 void expert_read_ahead(const unsigned long long* blobs, const int32_t* n, uint64_t bytes, void* stream) {
-    if (bytes == 0 || bytes % 16) throw std::runtime_error("inkling2 expert_read_ahead: bytes");
-    if (!expert_read_ahead_enabled()) return;
-#if BASALT_CUDA_CC >= 90
-    constexpr int kThreadsAhead = 32;
-#else
-    constexpr int kThreadsAhead = 256;
+#if BASALT_CUDA_CC < 90
+    static const bool enabled = []() {
+        const char* v = std::getenv("BASALT_ADA_READAHEAD");
+        return v && std::string(v) == "1";
+    }();
+    if (!enabled) { (void) blobs; (void) n; (void) bytes; (void) stream; return; }
 #endif
-    expert_read_ahead_kernel<<<kAheadBlocks, kThreadsAhead, 0, (cudaStream_t) stream>>>(blobs, n, bytes);
+    if (bytes == 0 || bytes % 16) throw std::runtime_error("inkling2 expert_read_ahead: bytes");
+    expert_read_ahead_kernel<<<kAheadBlocks, 32, 0, (cudaStream_t) stream>>>(blobs, n, bytes);
     check("expert_read_ahead");
 }
 
@@ -824,8 +748,7 @@ router_select_plan_kernel(const float* __restrict__ logits, const float* __restr
                           const unsigned long long* __restrict__ blobs, unsigned long long* __restrict__ ptr,
                           int32_t* __restrict__ start, int32_t* __restrict__ n_groups, int32_t* __restrict__ dst,
                           int32_t* __restrict__ tok, uint32_t* __restrict__ tally,
-                          unsigned long long* __restrict__ rec_blobs, int32_t* __restrict__ rec_n,
-                          float cache_bias, int tail_skip) {
+                          unsigned long long* __restrict__ rec_blobs, int32_t* __restrict__ rec_n) {
     constexpr int NE = 128;
     __shared__ unsigned long long blob[NE];
     __shared__ unsigned long long gblob[NE];
@@ -844,7 +767,7 @@ router_select_plan_kernel(const float* __restrict__ logits, const float* __restr
 
     const float sc_raw = 1.f / (1.f + expf(-logits[e]));
     const float sc = isnan(sc_raw) ? 0.f : sc_raw;
-    const float b_raw = sc_raw + my_bias + (my_blob ? cache_bias : 0.f);
+    const float b_raw = sc_raw + my_bias;
     const float b = isnan(b_raw) ? -INFINITY : b_raw;
     sb[e] = b;
     __syncthreads();
@@ -868,19 +791,7 @@ router_select_plan_kernel(const float* __restrict__ logits, const float* __restr
         float sum = 0.f;
         for (int r = 0; r < k; ++r) sum += sel[r];
         const float denom = sum + 1e-20f;
-        float wt[16];
-        for (int r = 0; r < k; ++r) {
-            wt[r] = sel[r] / denom * weight_scale;
-            weights[r] = wt[r];
-        }
-        if (tail_skip > 0 && tail_skip < k) {
-            for (int r = 0; r < k; ++r) {
-                if (!blob[sid[r]] && bk::route_weight_rank(wt, r, k) >= tail_skip) {
-                    ids[r] = -1;
-                    weights[r] = 0.0f;
-                }
-            }
-        }
+        for (int r = 0; r < k; ++r) weights[r] = sel[r] / denom * weight_scale;
     }
 
     int sv = c;
@@ -932,8 +843,7 @@ router_select_plan_multi_kernel(const float* __restrict__ logits, const float* _
                                 const unsigned long long* __restrict__ blobs, unsigned long long* __restrict__ ptr,
                                 int32_t* __restrict__ start, int32_t* __restrict__ n_groups, int32_t* __restrict__ dst,
                                 int32_t* __restrict__ tok, uint32_t* __restrict__ tally,
-                                unsigned long long* __restrict__ rec_blobs, int32_t* __restrict__ rec_n,
-                                float cache_bias, int tail_skip) {
+                                unsigned long long* __restrict__ rec_blobs, int32_t* __restrict__ rec_n) {
     constexpr int NE = 128;
     __shared__ unsigned long long blob[NE];
     __shared__ unsigned long long gblob[NE];
@@ -943,14 +853,12 @@ router_select_plan_multi_kernel(const float* __restrict__ logits, const float* _
     __shared__ int32_t sid[kMaxPairs];
     __shared__ int32_t wcnt[8 * NE];
     __shared__ int wsum[4][2];
-    __shared__ uint8_t non_tail[NE];
     __shared__ int groups;
 
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     if (tid < NE) {
-        const unsigned long long b = blobs[tid];
-        blob[tid] = b;
-        sbias[tid] = bias[tid] + (b ? cache_bias : 0.f);
+        blob[tid] = blobs[tid];
+        sbias[tid] = bias[tid];
         count[tid] = 0;
     }
     for (int j = tid; j < 8 * NE; j += 256) wcnt[j] = 0;
@@ -1020,22 +928,6 @@ router_select_plan_multi_kernel(const float* __restrict__ logits, const float* _
     }
     __syncthreads();
 
-    if (tail_skip > 0 && tail_skip < k) {
-        if (tid < NE) non_tail[tid] = 0;
-        __syncthreads();
-        for (int i = tid; i < rows * k; i += 256)
-            if (bk::route_weight_rank(weights, i, k) < tail_skip) non_tail[sid[i]] = 1;
-        __syncthreads();
-        for (int i = tid; i < rows * k; i += 256) {
-            const int e = sid[i];
-            if (!blob[e] && !non_tail[e]) {
-                ids[i] = -1;
-                weights[i] = 0.0f;
-            }
-        }
-        __syncthreads();
-    }
-
     if (tid < NE) {
         const int c = count[tid];
         int s = c, used = c > 0;
@@ -1097,19 +989,16 @@ router_select_plan_multi_kernel(const float* __restrict__ logits, const float* _
 void router_select_plan(const float* logits, const float* bias, int rows, int k, int n_expert, float weight_scale,
                         int32_t* ids, float* weights, const unsigned long long* blobs, unsigned long long* ptr,
                         int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream,
-                        uint32_t* tally, unsigned long long* rec_blobs, int32_t* rec_n, float cache_bias,
-                        int tail_skip) {
+                        uint32_t* tally, unsigned long long* rec_blobs, int32_t* rec_n) {
     if (rows <= 0) return;
     if (n_expert != 128 || rows * k > kMaxPairs || k > 16)
         throw std::runtime_error("inkling2 router_select_plan: unsupported geometry");
     if (rows == 1) {
         bk::launch_pdl(router_select_plan_kernel, dim3(1), dim3(128), 0, (cudaStream_t) stream, logits, bias, k,
-                       weight_scale, ids, weights, blobs, ptr, start, n_groups, dst, tok, tally, rec_blobs, rec_n,
-                       cache_bias, tail_skip);
+                       weight_scale, ids, weights, blobs, ptr, start, n_groups, dst, tok, tally, rec_blobs, rec_n);
     } else {
         bk::launch_pdl(router_select_plan_multi_kernel, dim3(1), dim3(256), 0, (cudaStream_t) stream, logits, bias, rows, k,
-                       weight_scale, ids, weights, blobs, ptr, start, n_groups, dst, tok, tally, rec_blobs, rec_n,
-                       cache_bias, tail_skip);
+                       weight_scale, ids, weights, blobs, ptr, start, n_groups, dst, tok, tally, rec_blobs, rec_n);
     }
     check("router_select_plan");
 }

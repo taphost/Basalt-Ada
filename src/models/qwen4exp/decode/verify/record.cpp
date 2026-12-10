@@ -35,7 +35,8 @@ bool Verifier::WindowRecorder::run() {
     using namespace basalt::kernels;
     if (!inputs()) return false;
     fuse_head_gr = (v_.le_ == g.n_layers) && (v_.head_ != nullptr && v_.head_->loaded()) &&
-                              !cvec().covers(g.n_layers - 1);
+                   !cvec().covers(g.n_layers - 1) &&
+                   !(loop_adapter().loaded() && loop_adapter().step(step_hi - 1).is_core_end);
     const auto& la = loop_adapter();
     const bool looped = la.loaded();
     cur_pending = false;
@@ -44,6 +45,7 @@ bool Verifier::WindowRecorder::run() {
             const auto& st = la.step(step);
             if (st.has_mixer) {
                 if (cur_pending) {
+                    if (comb_def) flush_comb();
                     loop_hc_flush(v_.R_, v_.bo_, v_.inj2_, HC, N, T, cs);
                     cur_pending = false;
                 }
@@ -59,6 +61,7 @@ bool Verifier::WindowRecorder::run() {
             const auto& st = la.step(step);
             if (st.is_prelude_end) {
                 if (cur_pending) {
+                    if (comb_def) flush_comb();
                     loop_hc_flush(v_.R_, v_.bo_, v_.inj2_, HC, N, T, cs);
                     cur_pending = false;
                 }
@@ -70,6 +73,7 @@ bool Verifier::WindowRecorder::run() {
             }
             if (st.is_core_end) {
                 if (cur_pending) {
+                    if (comb_def) flush_comb();
                     loop_hc_flush(v_.R_, v_.bo_, v_.inj2_, HC, N, T, cs);
                     cur_pending = false;
                 }
@@ -106,11 +110,11 @@ bool Verifier::WindowRecorder::run() {
         if (!v_.batch_rec_ && v_.next_ != nullptr && v_.next_->m_flag_ != nullptr) signal_flag(v_.next_->m_flag_ + 12, 1, cs);
         return true;
     }
-    if (v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_ && v_.dflash2_ != nullptr &&
-        cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal) != cudaSuccess) {
-        err = "verify: record df_taps_ev_ failed";
-        return false;
-    }
+    // the layers are done, so are a solo window's taps: the drafter's commit of its rows may start beside the head
+    // (df_taps_event; beside the layers it would slow their full-GPU kernels by as much as it saves)
+    if (v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_ && !v_.df_layers_.empty() &&
+        std::find(v_.df_layers_.begin(), v_.df_layers_.end(), (int) g.n_layers - 1) == v_.df_layers_.end())
+        cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
     return head();
 }
 

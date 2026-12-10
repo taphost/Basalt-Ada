@@ -54,10 +54,10 @@ __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_grou
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
 
+#if BASALT_CUDA_CC >= 100
 template <int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
@@ -65,28 +65,18 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                    "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
-#else
-    float f[4] = {0.f, 0.f, 0.f, 0.f};
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(f[0]), "+f"(f[1]), "+f"(f[2]), "+f"(f[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-    const int lane = threadIdx.x & 31, tig = lane & 3;
-    const unsigned sa0 = __shfl_sync(0xffffffffu, sfa, lane & ~1);
-    const unsigned sa1 = __shfl_sync(0xffffffffu, sfa, (lane & ~1) | 1);
-    const unsigned sb0 = __shfl_sync(0xffffffffu, sfb, tig * 8);
-    const unsigned sb1 = __shfl_sync(0xffffffffu, sfb, tig * 8 + 4);
-    auto ue = [](unsigned u) -> float { return u ? __uint_as_float(u << 23) : 0.0f; };
-    const float fa0 = ue((sa0 >> (KS * 8)) & 0xffu);
-    const float fa1 = ue((sa1 >> (KS * 8)) & 0xffu);
-    const float fb0 = ue((sb0 >> (KS * 8)) & 0xffu);
-    const float fb1 = ue((sb1 >> (KS * 8)) & 0xffu);
-    c[0] += f[0] * (fa0 * fb0);
-    c[1] += f[1] * (fa0 * fb1);
-    c[2] += f[2] * (fa1 * fb0);
-    c[3] += f[3] * (fa1 * fb1);
-#endif
 }
+#else
+__device__ __forceinline__ float ue8m0_f(unsigned u) {
+    if (u == 0xFFu) return 0.0f;
+    return u == 0u ? __uint_as_float(0x00400000u) : __uint_as_float(u << 23);
+}
+__device__ __forceinline__ void mma_e4m3_ada(float (&d)[4], const unsigned* a, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#endif
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
 
@@ -128,13 +118,15 @@ __device__ __forceinline__ float gelu_tanh(float g) {
 
 // One warp processes 128 contiguous elements (4 MXFP8 32-element blocks): 4 elements per thread via vectorized
 // float4 / uint2 loads, packed uint32_t (4x E4M3) stores, and 1 coalesced uint32_t (4x UE8M0) scale store per warp.
+// `first` / `end` (device): only rows [*first, *end), block x being row *first + x; null: rows [0, rows)
 template <typename T>
 __global__ void quantize_mxfp8_kernel(const T* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
-                                      uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
+                                      uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                                      const int32_t* __restrict__ first, const int32_t* __restrict__ end) {
     const int gpr = (int) (cols >> 7);   // 128-element groups per row
-    const int64_t r = (int64_t) blockIdx.x;
+    const int64_t r = (int64_t) blockIdx.x + (first ? (int64_t) *first : 0);
     const int g = (int) blockIdx.y * (blockDim.x >> 5) + (int) (threadIdx.x >> 5);
-    if (r >= rows || g >= gpr) return;
+    if (r >= (end ? (int64_t) *end : rows) || g >= gpr) return;
     const int lane = threadIdx.x & 31;
     const int col = (g << 7) + (lane << 2);
 
@@ -266,7 +258,9 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
     const int group = lane >> 2, tig = lane & 3;
     const int a_row = (lane & 7) + (((lane >> 3) & 1) << 3);
     const int a_col = ((lane >> 4) & 1) * 16;
+#if BASALT_CUDA_CC >= 100
     const int sfa_row = ((lane & 1) << 3) | group;
+#endif
 
     unsigned b_base_mod16[4];
 #pragma unroll
@@ -297,6 +291,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
             const uint8_t* bs = smem + kNS * kAStage + st * kBStage;
             const uint32_t* asc = reinterpret_cast<const uint32_t*>(as + kACodeBytes);
 
+#if BASALT_CUDA_CC >= 100
             unsigned sfa[4];
 #pragma unroll
             for (int mt = 0; mt < 4; ++mt) sfa[mt] = asc[warp_m * 64 + mt * 16 + sfa_row];
@@ -329,6 +324,59 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                     for (int mt = 0; mt < 4; ++mt) mma_mxfp8<KS>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
                 }
             };
+#else
+            unsigned sfa_lo[4], sfa_hi[4];
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                sfa_lo[mt] = asc[warp_m * 64 + mt * 16 + group];
+                sfa_hi[mt] = asc[warp_m * 64 + mt * 16 + group + 8];
+            }
+
+            unsigned sfb0[4], sfb1[4];
+            const uint8_t* bp[4];
+            const unsigned kt_pad = (unsigned) (kt * kBlockBytes);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
+                const int pad = (int) ((b_base_mod16[r] + kt_pad) & 15u);
+                const uint8_t* p = bs + sr * kBRowStride + pad;
+                bp[r] = p + 4;
+                const unsigned sfb_raw = *reinterpret_cast<const uint32_t*>(p);
+                sfb0[r] = __shfl_sync(0xffffffffu, sfb_raw, (2 * tig) * 4);
+                sfb1[r] = __shfl_sync(0xffffffffu, sfb_raw, (2 * tig + 1) * 4);
+            }
+
+            auto step = [&]<int KS>() {
+                unsigned af[4][4];
+#pragma unroll
+                for (int mt = 0; mt < 4; ++mt)
+                    ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
+                          smem_addr(as + swa(warp_m * 64 + mt * 16 + a_row, KS * 32 + a_col)));
+                float fa0[4], fa1[4];
+#pragma unroll
+                for (int mt = 0; mt < 4; ++mt) {
+                    fa0[mt] = ue8m0_f((sfa_lo[mt] >> (KS * 8)) & 0xFFu);
+                    fa1[mt] = ue8m0_f((sfa_hi[mt] >> (KS * 8)) & 0xFFu);
+                }
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const uint8_t* q = bp[r] + KS * 32;
+                    const unsigned b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
+                    const unsigned b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
+                    const float fb0 = ue8m0_f((sfb0[r] >> (KS * 8)) & 0xFFu);
+                    const float fb1 = ue8m0_f((sfb1[r] >> (KS * 8)) & 0xFFu);
+#pragma unroll
+                    for (int mt = 0; mt < 4; ++mt) {
+                        float d[4] = {};
+                        mma_e4m3_ada(d, af[mt], b0, b1);
+                        acc[mt][r][0] = fmaf(d[0], fa0[mt] * fb0, acc[mt][r][0]);
+                        acc[mt][r][1] = fmaf(d[1], fa0[mt] * fb1, acc[mt][r][1]);
+                        acc[mt][r][2] = fmaf(d[2], fa1[mt] * fb0, acc[mt][r][2]);
+                        acc[mt][r][3] = fmaf(d[3], fa1[mt] * fb1, acc[mt][r][3]);
+                    }
+                }
+            };
+#endif
             step.template operator()<0>();
             step.template operator()<1>();
             step.template operator()<2>();
@@ -342,9 +390,9 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
 
     const int base_m = warp_m * 64 + group;
     if constexpr (SWIGLU) {
-        const bool sc = a.gate_softcap > 0.0f;
+        const bool scg = a.gate_softcap > 0.0f, scu = a.up_softcap > 0.0f;
         const float cg = a.gate_softcap, cu = a.up_softcap;
-        const float inv_cg = sc ? 1.0f / cg : 0.0f, inv_cu = sc ? 1.0f / cu : 0.0f;
+        const float inv_cg = scg ? 1.0f / cg : 0.0f, inv_cu = scu ? 1.0f / cu : 0.0f;
 #pragma unroll
         for (int mt = 0; mt < 4; ++mt) {
 #pragma unroll
@@ -361,12 +409,13 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                     if (a.gelu) {
                         v0 = __fmul_rn(gelu_tanh(g0), u0);
                         v1 = __fmul_rn(gelu_tanh(g1), u1);
-                    } else if (sc) {
-                        v0 = __fmul_rn(__fmul_rn(cg * fast_tanh(g0 * inv_cg), fast_sigmoid(g0)), cu * fast_tanh(u0 * inv_cu));
-                        v1 = __fmul_rn(__fmul_rn(cg * fast_tanh(g1 * inv_cg), fast_sigmoid(g1)), cu * fast_tanh(u1 * inv_cu));
                     } else {
-                        v0 = __fmul_rn(__fmul_rn(g0, fast_sigmoid(g0)), u0);
-                        v1 = __fmul_rn(__fmul_rn(g1, fast_sigmoid(g1)), u1);
+                        const float gc0 = scg ? cg * fast_tanh(g0 * inv_cg) : g0;
+                        const float gc1 = scg ? cg * fast_tanh(g1 * inv_cg) : g1;
+                        const float uc0 = scu ? cu * fast_tanh(u0 * inv_cu) : u0;
+                        const float uc1 = scu ? cu * fast_tanh(u1 * inv_cu) : u1;
+                        v0 = __fmul_rn(__fmul_rn(gc0, fast_sigmoid(g0)), uc0);
+                        v1 = __fmul_rn(__fmul_rn(gc1, fast_sigmoid(g1)), uc1);
                     }
                     if (a.dst_f16)
                         *reinterpret_cast<__half2*>(a.dst_f16 + out_row * a.ld_dst + col) = __floats2half2_rn(v0, v1);
@@ -423,7 +472,7 @@ void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, voi
     const dim3 grid((unsigned) rows, (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8));
     auto* codes = static_cast<uint8_t*>(act);
     quantize_mxfp8_kernel<float><<<grid, threads, 0, (cudaStream_t) stream>>>(
-        x, rows, cols, ld, codes, codes + scale_off(rows, cols));
+        x, rows, cols, ld, codes, codes + scale_off(rows, cols), nullptr, nullptr);
     ck("quantize_tokens");
 }
 
@@ -438,8 +487,40 @@ void quantize_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, voi
     const dim3 grid((unsigned) rows, (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8));
     auto* codes = static_cast<uint8_t*>(act);
     quantize_mxfp8_kernel<uint16_t><<<grid, threads, 0, (cudaStream_t) stream>>>(
-        x, rows, cols, ld, codes, codes + scale_off(rows, cols));
+        x, rows, cols, ld, codes, codes + scale_off(rows, cols), nullptr, nullptr);
     ck("quantize_f16");
+}
+
+void quantize_range(const float* x, int64_t cols, int64_t ld, void* act, int64_t act_rows, const int32_t* first,
+                    const int32_t* end, int64_t max_rows, void* stream) {
+    if (max_rows <= 0) return;
+    if (cols % 128 != 0) {
+        basalt::log::error("basalt", "prefill mxfp8: quantize_range cols %lld", (long long) cols);
+        std::exit(1);
+    }
+    const int gpr = (int) (cols >> 7);
+    const int threads = gpr <= 32 ? gpr * 32 : 256;
+    const dim3 grid((unsigned) max_rows, (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8));
+    auto* codes = static_cast<uint8_t*>(act);
+    quantize_mxfp8_kernel<float><<<grid, threads, 0, (cudaStream_t) stream>>>(
+        x, act_rows, cols, ld, codes, codes + scale_off(act_rows, cols), first, end);
+    ck("quantize_range");
+}
+
+namespace {
+__global__ void write_table_kernel(const BlobTable t, unsigned long long* __restrict__ dst) {
+    if ((int) threadIdx.x < t.n) dst[threadIdx.x] = (unsigned long long) (uintptr_t) t.blob[threadIdx.x];
+}
+}  // namespace
+
+void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
+    if (t.n <= 0) return;
+    if (t.n > kTableMax) {
+        basalt::log::error("basalt", "prefill mxfp8: write_table n=%d", t.n);
+        std::exit(1);
+    }
+    write_table_kernel<<<1, kTableMax, 0, (cudaStream_t) stream>>>(t, dst);
+    ck("write_table");
 }
 
 void run(const Product& p, void* stream) {
@@ -493,19 +574,35 @@ void run(const Product& p, void* stream) {
     else                         gemm_kernel<false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     ck("run");
 }
-
-#else  // BASALT_CUDA_CC < 100
+#else
 }  // namespace
 
 size_t act_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * (size_t) (cols >> 5); }
-static void no_mxfp8(const char* what) {
-    basalt::log::error("basalt", "prefill mxfp8: %s requires sm_100+ (Blackwell)", what);
+void plan_blocks(const int32_t*, int, int32_t*, void*) {
+    basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
     std::exit(1);
 }
-void plan_blocks(const int32_t*, int, int32_t*, void*) { no_mxfp8("plan_blocks"); }
-void quantize_tokens(const float*, int64_t, int64_t, int64_t, void*, void*) { no_mxfp8("quantize_tokens"); }
-void quantize_f16(const uint16_t*, int64_t, int64_t, int64_t, void*, void*) { no_mxfp8("quantize_f16"); }
-void run(const Product&, void*) { no_mxfp8("run"); }
-#endif  // BASALT_CUDA_CC >= 100
+void quantize_tokens(const float*, int64_t, int64_t, int64_t, void*, void*) {
+    basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
+    std::exit(1);
+}
+void quantize_f16(const uint16_t*, int64_t, int64_t, int64_t, void*, void*) {
+    basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
+    std::exit(1);
+}
+void quantize_range(const float*, int64_t, int64_t, void*, int64_t, const int32_t*, const int32_t*, int64_t, void*) {
+    basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
+    std::exit(1);
+}
+void write_table(const BlobTable&, unsigned long long*, void*) {
+    basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
+    std::exit(1);
+}
+void run(const Product& p, void* stream) {
+    (void) p; (void) stream;
+    basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
+    std::exit(1);
+}
+#endif  // BASALT_CUDA_CC >= 89
 
 }  // namespace basalt::prefill::mxfp8

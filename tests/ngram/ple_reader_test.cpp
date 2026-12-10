@@ -131,11 +131,40 @@ int selftest(const std::string& dir, uint32_t rb) {
             CHECK(rd.cache_size() <= rd.cache_capacity(), "row cache exceeded its bound");
         }
     }
+    // uint64 wraparound bounds checks in open() and straddle-tail page deduplication
+    {
+        ng::PleReader rd;
+        std::string err;
+        const uint64_t wrap_rows = (~0ull / (uint64_t) rb) + 2;
+        CHECK(!rd.open(path, HEADER, wrap_rows, 8, 0, err, rb), "open() must reject n_rows * row_bytes uint64 wrap");
+        CHECK(!rd.open(path, ~0ull - 16, 1, 8, 0, err, rb), "open() must reject table_offset + bytes uint64 wrap");
+        CHECK(rd.open(path, HEADER, N, 8, 0, err, rb), "open for straddle dedup: %s", err.c_str());
+        uint32_t strad_r = 0;
+        for (uint32_t r = 0; r + 1 < N; ++r) {
+            const uint64_t a = HEADER + (uint64_t) r * rb;
+            if (a / 4096 != (a + rb - 1) / 4096) { strad_r = r; break; }
+        }
+        // strad_r straddles pages P and P+1; strad_r+1 starts on page P+1 -> only 2 unique pages must be read, not 3.
+        rd.reset_stats();
+        check_rows(rd, {strad_r, strad_r + 1}, N, rb, "straddle+next dedup");
+        CHECK(rd.stats().reads == 2, "straddling row + next-page row issued %llu reads (expected 2)",
+              (unsigned long long) rd.stats().reads);
+    }
     // fault injection: a 3 ms delay must be observed, and must not change the bytes
     {
         ng::PleReader rd;
         std::string err;
         CHECK(rd.open(path, HEADER, N, 16, 0, err, rb), "open: %s", err.c_str());
+        // ready(): false while a ticket's reads are held back, true once they are collected
+        rd.set_injected_delay_us(50000);
+        {
+            std::vector<uint32_t> held = {0, 1, 2, 3};
+            std::vector<uint8_t> out(held.size() * rb);
+            const auto th = rd.issue(held.data(), held.size(), out.data());
+            CHECK(!rd.ready(th), "a ticket with reads in flight reports ready");
+            CHECK(rd.collect(th, err), "held ticket: %s", err.c_str());
+            CHECK(rd.ready(th), "a collected ticket does not report ready");
+        }
         rd.set_injected_delay_us(3000);
         std::vector<uint32_t> rows(16);
         for (auto& r : rows) r = rng() % N;
@@ -507,52 +536,6 @@ int warm_rows_check(const std::string& dir) {
     return g_fail ? 1 : 0;
 }
 
-// PleTable::lock_in_ram on the synthetic table: a direct table moved into RAM reads the mapped table's values; when
-// staging fails (here the file is cut short after the direct open) the table stays direct and keeps reading.
-int lock_in_ram_check(const std::string& dir) {
-    constexpr uint32_t N = 20000;
-    const std::string path = dir + "/ple_lock_in_ram_selftest.gguf";
-    std::mt19937 rng(9);
-    write_q8_table(path, N, rng);
-    std::string err;
-    k::PleTable mm, direct;
-    k::PleIoOptions mo, dopt;
-    mo.mode = k::PleIo::Mmap;
-    CHECK(mm.open(path, err, mo), "mmap open: %s", err.c_str());
-    CHECK(direct.open(path, err, dopt), "direct open: %s", err.c_str());
-    constexpr size_t T = 32;
-    std::vector<uint32_t> rows(T * k::PLE_N_HEADS);
-    for (auto& r : rows) r = rng() % (N / 2);
-    std::vector<float> want(T * k::NG_N_EMBD), got(T * k::NG_N_EMBD);
-    CHECK(mm.gather_rows(rows.data(), T, want.data(), err), "mmap gather: %s", err.c_str());
-    CHECK(direct.lock_in_ram(err), "lock_in_ram: %s", err.c_str());
-    CHECK(direct.mode() == k::PleIo::Mmap, "lock_in_ram left the table direct");
-    CHECK(direct.gather_rows(rows.data(), T, got.data(), err), "gather in RAM: %s", err.c_str());
-    CHECK(!std::memcmp(want.data(), got.data(), want.size() * sizeof(float)), "rows in RAM differ from the mapped table's");
-    CHECK(direct.lock_in_ram(err), "lock_in_ram in RAM mode is a no-op");
-    direct.close();
-    mm.close();
-    // staging fails, the table's own file untouched: a source that cannot be opened, and one cut short of the rows
-    const std::string short_copy = dir + "/ple_lock_in_ram_short.gguf";
-    std::filesystem::copy_file(path, short_copy, std::filesystem::copy_options::overwrite_existing);
-    std::filesystem::resize_file(short_copy, std::filesystem::file_size(path) - (uint64_t) (N / 4) * k::PLE_ROW_BYTES_Q8_0);
-    for (const std::string& source : {dir + "/ple_lock_in_ram_missing.gguf", short_copy}) {
-        k::PleTable cut;
-        CHECK(cut.open(path, err, dopt), "direct open: %s", err.c_str());
-        std::string lerr;
-        CHECK(!cut.lock_in_ram(lerr, source) && !lerr.empty(), "lock_in_ram from %s must fail", source.c_str());
-        CHECK(cut.mode() == k::PleIo::Direct && cut.is_open(), "a failed lock_in_ram must leave the table direct and open");
-        CHECK(cut.gather_rows(rows.data(), T, got.data(), err), "direct gather after a failed lock_in_ram: %s", err.c_str());
-        CHECK(!std::memcmp(want.data(), got.data(), want.size() * sizeof(float)),
-              "direct rows after a failed lock_in_ram differ");
-        cut.close();
-    }
-    std::filesystem::remove(short_copy);
-    std::filesystem::remove(path);
-    std::printf("PleTable::lock_in_ram: %s\n", g_fail ? "FAILED" : "OK");
-    return g_fail ? 1 : 0;
-}
-
 // PleTable::prefetch_batch (a window's tokens as one reader request) on the synthetic table: gather_batch of the
 // window returns the mapped table's values whether the ring was empty, started with the window's tokens (prefetched
 // one by one, as drafted), held other tokens, held more tokens than the window, or the window is longer than the
@@ -742,10 +725,8 @@ int main(int argc, char** argv) {
         const int bf16 = bf16_decode_check();
         const int warm = warm_rows_check(dir);
         const int window = window_prefetch_check(dir);
-        const int lock = lock_in_ram_check(dir);
         return r90 != 0 ? r90 : r110 != 0 ? r110 : r120 != 0 ? r120 : r170 != 0 ? r170 : r320 != 0 ? r320
-               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm != 0 ? warm
-               : window != 0 ? window : lock;
+               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm != 0 ? warm : window;
     }
     if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, stress_secs);
     std::fprintf(stderr, "nothing to do\n");

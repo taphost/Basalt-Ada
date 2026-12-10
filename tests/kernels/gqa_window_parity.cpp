@@ -12,8 +12,16 @@
 // CPU reference on those values; rows bitwise the same at every width.
 // The segmented reader (gqa_window_attn_segs): int8 and fp16 segments over distinct caches and depths, each bitwise its
 // own solo call; segment 1 read with segment 0's scales must differ.
+// The wide reader (a drafter's `wide` call) at DFlash 2's geometry (32 query heads, a block of 8 rows over a 2,048-position
+// window in a ring of 2,112 cells, the ring's cells as the split budget): near the reference, and a segment's rows bitwise
+// the same alone and among 16 of mixed depths (shallow blocks of a few chunks beside full windows).
+// Device-position capture (`pos_dev != nullptr`): a single captured CUDA graph replayed across ring wraparound
+// (0..256000, causal 0/1), a non-zero `min_pos` floor (130000..256000), and `wide` + `block` in fp16 and int8, each
+// bitwise equal to the direct eager call in both fp32 and bf16 outputs.
 // --bench: the full-attention layer's call (a window of 1..32 rows over every cell) at 4K..160K cells, fp16 and int8, us per
-// call and the K/V bytes read once per call over that time, and the sliding layer's call.  Exit 77 without a GPU.
+// call and the K/V bytes read once per call over that time, the sliding layer's call, and DFlash 2's window call plain
+// and wide, with its ring in L2 and out of it, at Inkling's geometry and at Qwen4's (16 / 2 heads, windows of
+// 128..2048 positions on the drafter's splits).  Exit 77 without a GPU.
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 
@@ -102,9 +110,9 @@ Cache make_cache(int64_t cap, std::mt19937& rng) {
 }
 
 // one query row: positions [lo, hi), cell p % cap
-void ref_row(const float* q, const Cache& c, int64_t lo, int64_t hi, double* out) {
-    for (int h = 0; h < NH; ++h) {
-        const int kvh = h / (NH / NKV);
+void ref_row(const float* q, const Cache& c, int64_t lo, int64_t hi, double* out, int nh = NH) {
+    for (int h = 0; h < nh; ++h) {
+        const int kvh = h / (nh / NKV);
         std::vector<double> s;
         double mx = -1e300;
         for (int64_t p = lo; p < hi; ++p) {
@@ -225,33 +233,6 @@ int main(int argc, char** argv) {
     const unsigned long long frozen = 0x966f4088b1f5f753ull;   // the one-tile kernel's
     std::printf("gqa_window_attn hash: %016llx (bits against the frozen hash: %s)\n", hash, hash == frozen ? "identical" : "DIFFERENT");
     if (hash != frozen) ++fails;
-    {   // out16 (null fp32 out): bitwise float-to-bf16 round-to-nearest-even of fp32 out
-        const Case& lc = cases[sizeof(cases) / sizeof(cases[0]) - 1];
-        const Cache& c = lc.ring ? ring : full;
-        const int64_t hi = lc.pos + BW;
-        const int64_t window = lc.window > 0 ? lc.window : lc.pos + BW;
-        const int64_t lo_all = std::max<int64_t>(0, lc.pos - window + 1);
-        const int64_t scells = std::min<int64_t>(c.cap, hi - lo_all + 64);
-        uint16_t* dout16 = dev<uint16_t>((size_t) BW * NH * HD);
-        basalt::kernels::gqa_window_attn(dq, c.dk, c.dv, NH, NKV, HD, lc.pos, BW, hi, window, c.cap, dscr, scells,
-                                         nullptr, S, lc.block, {}, false, dout16);
-        ck(cudaStreamSynchronize(S), "window attention out16");
-        std::vector<uint16_t> got16((size_t) BW * NH * HD);
-        ck(cudaMemcpy(got16.data(), dout16, got16.size() * 2, cudaMemcpyDeviceToHost), "copy out16");
-        int out16_diff = 0;
-        for (size_t i = 0; i < got16.size(); ++i) {
-            uint32_t u = 0;
-            std::memcpy(&u, &wide[i], 4);
-            const uint16_t ref16 = ((u & 0x7fffffffu) > 0x7f800000u)
-                                       ? (uint16_t) 0x7fc0u
-                                       : (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-            if (got16[i] != ref16) ++out16_diff;
-        }
-        std::printf("gqa_window_attn out16: bitwise fp32->bf16 RNE: %s (%d of %zu differ)\n",
-                    out16_diff ? "NO" : "yes", out16_diff, got16.size());
-        if (out16_diff) ++fails;
-        cudaFree(dout16);
-    }
     // one launch of 64 segments of 5 rows (a batched drafter's blocks at 64 slots, past the 32 segments and 64 rows a
     // launch once took) against each segment alone, bitwise; half in the ring, half in the full cache's windows
     {
@@ -287,23 +268,6 @@ int main(int argc, char** argv) {
         std::printf("gqa_window_attn_segs: %d segments of %d rows in one launch = each alone: %s (%d differ)\n", NSEG, T,
                     seg_diff ? "NO" : "yes", seg_diff);
         if (seg_diff) ++fails;
-        // causal = true across segments (DFlash2 batched block attention)
-        for (int k = 0; k < NSEG; ++k) segs[k].causal = true;
-        basalt::kernels::gqa_window_attn_segs(dsq, NH, NKV, HD, segs, NSEG, sscr, scells, dso, S);
-        ck(cudaStreamSynchronize(S), "causal segments attention");
-        ck(cudaMemcpy(all.data(), dso, all.size() * 4, cudaMemcpyDeviceToHost), "copy causal");
-        int causal_diff = 0;
-        for (int k = 0; k < NSEG; ++k) {
-            const basalt::kernels::GqaWindowSeg& g = segs[k];
-            basalt::kernels::gqa_window_attn(dsq + (size_t) k * T * NH * HD, g.k_cache, g.v_cache, NH, NKV, HD, g.pos0, T, g.hi, g.window,
-                                             g.cap, sscr, scells, done, S, true, {}, true);
-            ck(cudaStreamSynchronize(S), "causal window attention");
-            ck(cudaMemcpy(one.data(), done, one.size() * 4, cudaMemcpyDeviceToHost), "copy causal one");
-            if (std::memcmp(one.data(), &all[(size_t) k * T * NH * HD], one.size() * 4)) ++causal_diff;
-        }
-        std::printf("gqa_window_attn_segs causal: %d segments = each alone: %s (%d differ)\n", NSEG,
-                    causal_diff ? "NO" : "yes", causal_diff);
-        if (causal_diff) ++fails;
         if (bench) {
             cudaEvent_t e0, e1;
             cudaEventCreate(&e0);
@@ -475,6 +439,272 @@ int main(int argc, char** argv) {
     }
     cudaFree(full.dk); cudaFree(full.dv); cudaFree(ring.dk); cudaFree(ring.dv); cudaFree(dscr); cudaFree(dwide);
 
+    // DFlash 2's sliding layers through the wide reader
+    {
+        constexpr int DH = 32, DT = 8, NS = 16;
+        const int64_t dwin = 2048, dcap = dwin + 64;
+        const int64_t scells = dcap;   // the drafter's split budget: its ring's cells, at every depth
+        Cache dc = make_cache(dcap, rng);
+        const size_t blk = (size_t) DT * DH * HD;
+        std::vector<float> dqh((size_t) NS * blk);
+        for (auto& x : dqh) x = 2.0f * draw(rng);
+        float* ddq = dev<float>(dqh.size());
+        float* dall = dev<float>(dqh.size());
+        float* done = dev<float>(blk);
+        ck(cudaMemcpy(ddq, dqh.data(), dqh.size() * 4, cudaMemcpyHostToDevice), "copy");
+        float* dscr2 = dev<float>(basalt::kernels::gqa_decode_scratch_floats(scells, NS * DT, DH, HD));
+        basalt::kernels::GqaWindowSeg segs[NS];
+        for (int k = 0; k < NS; ++k) {
+            // a wrapped ring with windows off the chunk grid; every third block shallow (positions 127 .. 232)
+            const int64_t pos = k % 3 == 1 ? 120 + 7 * k : 100003 + 131 * k;
+            segs[k] = {dc.dk, dc.dv, pos, DT, pos + DT, dwin, dcap, false};
+        }
+        basalt::kernels::gqa_window_attn_segs(ddq, DH, NKV, HD, segs, NS, dscr2, scells, dall, S, true);
+        ck(cudaStreamSynchronize(S), "wide attention");
+        std::vector<float> all(dqh.size()), one(blk);
+        ck(cudaMemcpy(all.data(), dall, all.size() * 4, cudaMemcpyDeviceToHost), "copy");
+        int seg_diff = 0;
+        double worst_w = 0;
+        std::vector<double> want((size_t) DH * HD);
+        for (int k = 0; k < NS; ++k) {
+            basalt::kernels::gqa_window_attn_segs(ddq + k * blk, DH, NKV, HD, &segs[k], 1, dscr2, scells, done, S, true);
+            ck(cudaStreamSynchronize(S), "wide attention");
+            ck(cudaMemcpy(one.data(), done, blk * 4, cudaMemcpyDeviceToHost), "copy");
+            if (std::memcmp(one.data(), &all[k * blk], blk * 4)) ++seg_diff;
+            if (k % 2) continue;
+            for (int t = 0; t < DT; ++t) {
+                ref_row(&dqh[k * blk + (size_t) t * DH * HD], dc, std::max<int64_t>(0, segs[k].pos0 + t - dwin + 1), segs[k].hi,
+                        want.data(), DH);
+                for (int j = 0; j < DH * HD; ++j)
+                    worst_w = std::max(worst_w, std::fabs(one[(size_t) t * DH * HD + j] - want[(size_t) j]));
+            }
+        }
+        std::printf("gqa_window_attn_segs wide, DFlash 2 window: max abs %.3g vs double%s\n", worst_w, worst_w > 2e-3 ? "  FAIL" : "");
+        if (worst_w > 2e-3) ++fails;
+        std::printf("gqa_window_attn_segs wide: %d segments' rows, mixed depths, = each alone: %s (%d differ)\n", NS, seg_diff ? "NO" : "yes",
+                    seg_diff);
+        if (seg_diff) ++fails;
+        // the captured form: the same window through a device pos0 (hi = T, pos0 = 0 on the host) must be bitwise the
+        // host call's rows, at a depth where the ring has long since wrapped
+        {
+            const int64_t pos = segs[0].pos0;
+            int32_t* dpos = dev<int32_t>(1);
+            ck(cudaMemcpy(dpos, &pos, 4, cudaMemcpyHostToDevice), "copy");
+            basalt::kernels::GqaWindowSeg gd = {};
+            gd.k_cache = dc.dk;
+            gd.v_cache = dc.dv;
+            gd.pos_dev = dpos;
+            gd.T = DT;
+            gd.hi = DT;
+            gd.window = dwin;
+            gd.cap = dcap;
+            basalt::kernels::gqa_window_attn_segs(ddq, DH, NKV, HD, &gd, 1, dscr2, scells, dall, S, true);
+            ck(cudaStreamSynchronize(S), "wide attention (pos_dev)");
+            std::vector<float> devout(blk);
+            ck(cudaMemcpy(devout.data(), dall, devout.size() * 4, cudaMemcpyDeviceToHost), "copy");
+            basalt::kernels::gqa_window_attn_segs(ddq, DH, NKV, HD, &segs[0], 1, dscr2, scells, done, S, true);
+            ck(cudaStreamSynchronize(S), "wide attention");
+            ck(cudaMemcpy(one.data(), done, blk * 4, cudaMemcpyDeviceToHost), "copy");
+            const bool bits = !std::memcmp(one.data(), devout.data(), blk * 4);
+            std::printf("gqa_window_attn_segs pos_dev: bitwise the host call's rows: %s\n", bits ? "yes" : "NO");
+            if (!bits) ++fails;
+            cudaFree(dpos);
+        }
+        if (bench) {
+            // 96 MiB written before a cold call: the ring leaves L2 as a verify pass between drafts makes it
+            uint8_t* flush = dev<uint8_t>((size_t) 96 << 20);
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0);
+            cudaEventCreate(&e1);
+            const basalt::kernels::GqaWindowSeg& g = segs[0];
+            for (const bool wide_call : {false, true})
+                for (const bool cold : {false, true}) {
+                    const auto call = [&] {
+                        if (wide_call) basalt::kernels::gqa_window_attn_segs(ddq, DH, NKV, HD, &g, 1, dscr2, scells, done, S, true);
+                        else basalt::kernels::gqa_window_attn(ddq, g.k_cache, g.v_cache, DH, NKV, HD, g.pos0, DT, g.hi, g.window,
+                                                              g.cap, dscr2, scells, done, S);
+                    };
+                    double us = 0;
+                    const int iters = 50;
+                    for (int i = 0; i < iters + 3; ++i) {
+                        if (cold) ck(cudaMemsetAsync(flush, i & 0xff, (size_t) 96 << 20, S), "flush");
+                        cudaEventRecord(e0, S);
+                        call();
+                        cudaEventRecord(e1, S);
+                        ck(cudaEventSynchronize(e1), "bench");
+                        float ms = 0;
+                        cudaEventElapsedTime(&ms, e0, e1);
+                        if (i >= 3) us += 1e3 * ms;
+                    }
+                    std::printf("bench: DFlash 2 window attention %s, %d rows x a %lld-position window, ring %s: %.1f us\n",
+                                wide_call ? "wide" : "plain", DT, (long long) dwin, cold ? "out of L2" : "in L2", us / iters);
+                }
+            cudaFree(flush);
+        }
+        cudaFree(dc.dk); cudaFree(dc.dv); cudaFree(ddq); cudaFree(dall); cudaFree(done); cudaFree(dscr2);
+    }
+
+    // gqa_window_attn_segs with pos_dev != nullptr must derive the sliding-window chunk base on-device so a single
+    // captured graph matches direct pos_dev == nullptr bitwise across ring wraparound, min_pos floors, and wide/int8.
+    {
+        constexpr int W_DF = 2048, CAP_DF = W_DF + 64, B_DF = 8, NH_DF = 32, NKV_DF = 4;
+        const int64_t scr_cells = CAP_DF + 64;
+        std::mt19937 rng_df(7771);
+        std::vector<float> hq_df((size_t) B_DF * NH_DF * HD);
+        std::vector<uint16_t> hk_df((size_t) CAP_DF * NKV_DF * HD), hv_df((size_t) CAP_DF * NKV_DF * HD);
+        for (float& x : hq_df) x = ((int) (rng_df() & 2047) - 1024) / 512.0f;
+        for (uint16_t& x : hk_df) x = basalt::kernels::f16_from_f32(((int) (rng_df() & 2047) - 1024) / 512.0f);
+        for (uint16_t& x : hv_df) x = basalt::kernels::f16_from_f32(((int) (rng_df() & 2047) - 1024) / 512.0f);
+        Cache8 q8_df;
+        std::vector<uint16_t> deq_k, deq_v;
+        quantize(hk_df, q8_df.k, q8_df.ks, deq_k);
+        quantize(hv_df, q8_df.v, q8_df.vs, deq_v);
+        q8_df.d.k = dev<int8_t>(q8_df.k.size());
+        q8_df.d.v = dev<int8_t>(q8_df.v.size());
+        q8_df.d.ks = dev<uint16_t>(q8_df.ks.size());
+        q8_df.d.vs = dev<uint16_t>(q8_df.vs.size());
+        ck(cudaMemcpy(q8_df.d.k, q8_df.k.data(), q8_df.k.size(), cudaMemcpyHostToDevice), "df cp k8");
+        ck(cudaMemcpy(q8_df.d.v, q8_df.v.data(), q8_df.v.size(), cudaMemcpyHostToDevice), "df cp v8");
+        ck(cudaMemcpy(q8_df.d.ks, q8_df.ks.data(), q8_df.ks.size() * 2, cudaMemcpyHostToDevice), "df cp ks8");
+        ck(cudaMemcpy(q8_df.d.vs, q8_df.vs.data(), q8_df.vs.size() * 2, cudaMemcpyHostToDevice), "df cp vs8");
+
+        float* dq_df = dev<float>(hq_df.size());
+        uint16_t* dk_df = dev<uint16_t>(hk_df.size());
+        uint16_t* dv_df = dev<uint16_t>(hv_df.size());
+        float* dscr_df = dev<float>(basalt::kernels::gqa_decode_scratch_floats(scr_cells, B_DF, NH_DF, HD));
+        float* do_ref = dev<float>(hq_df.size());
+        float* do_dev = dev<float>(hq_df.size());
+        uint16_t* do16_ref = dev<uint16_t>(hq_df.size());
+        uint16_t* do16_dev = dev<uint16_t>(hq_df.size());
+        int32_t* dpos_df = dev<int32_t>(1);
+        ck(cudaMemcpy(dq_df, hq_df.data(), hq_df.size() * 4, cudaMemcpyHostToDevice), "df cp q");
+        ck(cudaMemcpy(dk_df, hk_df.data(), hk_df.size() * 2, cudaMemcpyHostToDevice), "df cp k");
+        ck(cudaMemcpy(dv_df, hv_df.data(), hv_df.size() * 2, cudaMemcpyHostToDevice), "df cp v");
+
+        std::vector<float> a(hq_df.size()), b(hq_df.size());
+        std::vector<uint16_t> a16(hq_df.size()), b16(hq_df.size());
+        int pd_ok = 0, pd_tot = 0;
+        double pd_ref_abs = 0, pd_ref_rel = 0;
+        const auto run_suite = [&](const char* tag, int64_t min_pos, bool causal, bool block, bool wide_mode, bool use_i8,
+                                   const std::vector<int64_t>& positions, bool check_double_last) {
+            basalt::kernels::GqaWindowSeg cap_seg{};
+            cap_seg.k_cache = use_i8 ? nullptr : dk_df;
+            cap_seg.v_cache = use_i8 ? nullptr : dv_df;
+            cap_seg.q8 = use_i8 ? q8_df.d : basalt::kernels::KvInt8{};
+            cap_seg.pos0 = min_pos;
+            cap_seg.T = B_DF;
+            cap_seg.hi = min_pos + B_DF;
+            cap_seg.window = W_DF;
+            cap_seg.cap = CAP_DF;
+            cap_seg.block = block;
+            cap_seg.min_pos = min_pos;
+            cap_seg.causal = causal;
+            cap_seg.pos_dev = dpos_df;
+            const int32_t init_p = (int32_t) min_pos;
+            ck(cudaMemcpy(dpos_df, &init_p, 4, cudaMemcpyHostToDevice), "df cp init pos");
+            basalt::kernels::gqa_window_attn_segs(dq_df, NH_DF, NKV_DF, HD, &cap_seg, 1, dscr_df, scr_cells, do_dev, S,
+                                                  wide_mode, do16_dev);
+            ck(cudaStreamSynchronize(S), "df warm");
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            ck(cudaStreamBeginCapture(S, cudaStreamCaptureModeThreadLocal), "df cap begin");
+            basalt::kernels::gqa_window_attn_segs(dq_df, NH_DF, NKV_DF, HD, &cap_seg, 1, dscr_df, scr_cells, do_dev, S,
+                                                  wide_mode, do16_dev);
+            ck(cudaStreamEndCapture(S, &graph), "df cap end");
+            ck(cudaGraphInstantiate(&exec, graph, 0), "df cap inst");
+            ck(cudaGraphDestroy(graph), "df cap destroy");
+
+            for (size_t pi = 0; pi < positions.size(); ++pi) {
+                const int64_t p0 = positions[pi];
+                ++pd_tot;
+                const int32_t p32 = (int32_t) p0;
+                ck(cudaMemcpy(dpos_df, &p32, 4, cudaMemcpyHostToDevice), "df cp pos");
+                basalt::kernels::GqaWindowSeg ref_seg = cap_seg;
+                ref_seg.pos0 = p0;
+                ref_seg.hi = p0 + B_DF;
+                ref_seg.pos_dev = nullptr;
+                ck(cudaMemsetAsync(do_ref, 0, hq_df.size() * 4, S), "z ref");
+                ck(cudaMemsetAsync(do_dev, 0, hq_df.size() * 4, S), "z dev");
+                ck(cudaMemsetAsync(do16_ref, 0, hq_df.size() * 2, S), "z ref16");
+                ck(cudaMemsetAsync(do16_dev, 0, hq_df.size() * 2, S), "z dev16");
+                basalt::kernels::gqa_window_attn_segs(dq_df, NH_DF, NKV_DF, HD, &ref_seg, 1, dscr_df, scr_cells, do_ref, S,
+                                                      wide_mode, do16_ref);
+                ck(cudaGraphLaunch(exec, S), "df graph launch");
+                ck(cudaStreamSynchronize(S), "df sync");
+                ck(cudaMemcpy(a.data(), do_ref, a.size() * 4, cudaMemcpyDeviceToHost), "rd a");
+                ck(cudaMemcpy(b.data(), do_dev, b.size() * 4, cudaMemcpyDeviceToHost), "rd b");
+                ck(cudaMemcpy(a16.data(), do16_ref, a16.size() * 2, cudaMemcpyDeviceToHost), "rd a16");
+                ck(cudaMemcpy(b16.data(), do16_dev, b16.size() * 2, cudaMemcpyDeviceToHost), "rd b16");
+                size_t diffs = 0, nonzero = 0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    if (!std::isfinite(b[i]) || std::memcmp(&a[i], &b[i], 4) != 0 || a16[i] != b16[i]) ++diffs;
+                    if (std::isfinite(b[i]) && b[i] != 0.0f) ++nonzero;
+                }
+                if (diffs > 0 || nonzero == 0) {
+                    std::printf("FAIL pos_dev %s causal=%d pos=%lld min_pos=%lld diffs=%zu nonzero=%zu\n", tag, (int) causal,
+                                (long long) p0, (long long) min_pos, diffs, nonzero);
+                    ++fails;
+                } else {
+                    ++pd_ok;
+                }
+                if (check_double_last && pi + 1 == positions.size()) {
+                    for (int t = 0; t < B_DF; ++t) {
+                        const int64_t lo = std::max<int64_t>(min_pos, p0 + (block ? 0 : t) - W_DF + 1);
+                        const int64_t hi = causal ? p0 + t + 1 : p0 + B_DF;
+                        for (int h = 0; h < NH_DF; ++h) {
+                            const int kvh = h / (NH_DF / NKV_DF);
+                            std::vector<double> sc((size_t) (hi - lo));
+                            double mx = -1e300;
+                            for (int64_t p = lo; p < hi; ++p) {
+                                const size_t cell = (size_t) (p % CAP_DF);
+                                double dot = 0;
+                                for (int d = 0; d < HD; ++d)
+                                    dot += (double) hq_df[((size_t) t * NH_DF + h) * HD + d] *
+                                           h2f(hk_df[(cell * NKV_DF + kvh) * HD + d]);
+                                sc[(size_t) (p - lo)] = dot / std::sqrt((double) HD);
+                                mx = std::max(mx, sc[(size_t) (p - lo)]);
+                            }
+                            double sum = 0;
+                            for (double& v : sc) { v = std::exp(v - mx); sum += v; }
+                            for (int d = 0; d < HD; ++d) {
+                                double acc = 0;
+                                for (int64_t p = lo; p < hi; ++p) {
+                                    const size_t cell = (size_t) (p % CAP_DF);
+                                    acc += sc[(size_t) (p - lo)] * h2f(hv_df[(cell * NKV_DF + kvh) * HD + d]);
+                                }
+                                const double want = acc / sum;
+                                const double err = std::fabs((double) b[((size_t) t * NH_DF + h) * HD + d] - want);
+                                const double rel = err / std::max(std::fabs(want), 1e-2);
+                                if (!(err <= pd_ref_abs)) pd_ref_abs = err;
+                                if (!(rel <= pd_ref_rel)) pd_ref_rel = rel;
+                            }
+                        }
+                    }
+                }
+            }
+            ck(cudaGraphExecDestroy(exec), "df exec destroy");
+        };
+
+        const std::vector<int64_t> wrap_pos = {0, 1, 31, 32, 2040, 2047, 2048, 2078, 2079, 2080, 2208, 3500, 4096, 131072, 256000};
+        const std::vector<int64_t> floor_pos = {130000, 130031, 130032, 131000, 132047, 132048, 132079, 132080, 135000, 256000};
+        const std::vector<int64_t> wide_pos = {0, 2078, 2079, 2208, 131072, 256000};
+        for (int causal = 0; causal <= 1; ++causal) {
+            run_suite("plain", 0, causal != 0, false, false, false, wrap_pos, causal == 0);
+            run_suite("floor", 130000, causal != 0, false, false, false, floor_pos, false);
+        }
+        run_suite("wide_fp16", 0, false, true, true, false, wide_pos, false);
+        run_suite("wide_int8", 0, false, true, true, true, wide_pos, false);
+        const bool ref_bad = !(pd_ref_abs <= 2e-3);
+        std::printf("pos_dev captured sliding-window parity (0..256000, floor, wide fp16/int8): %d/%d bitwise equal; "
+                    "pos=256000 vs double: max abs %.3g rel %.3g%s\n",
+                    pd_ok, pd_tot, pd_ref_abs, pd_ref_rel, ref_bad ? "  FAIL" : "");
+        if (ref_bad) ++fails;
+
+        cudaFree(q8_df.d.k); cudaFree(q8_df.d.v); cudaFree(q8_df.d.ks); cudaFree(q8_df.d.vs);
+        cudaFree(dq_df); cudaFree(dk_df); cudaFree(dv_df); cudaFree(dscr_df);
+        cudaFree(do_ref); cudaFree(do_dev); cudaFree(do16_ref); cudaFree(do16_dev); cudaFree(dpos_df);
+    }
+
     if (bench) {
         // the drafter's full-attention layer: every row of the block sees [0, pos + 8); the splits from the cells it reads
         const int64_t depth_max = 160 * 1024;
@@ -537,6 +767,56 @@ int main(int argc, char** argv) {
             cudaEventElapsedTime(&ms, e0, e1);
             std::printf("bench: window attention %d rows x a %lld-position window in a %lld-cell ring: %.1f us\n", T, (long long) rw,
                         (long long) rcap, 1e3 * ms / 200);
+        }
+        // Qwen4's DFlash 2 window call (16 query heads, 2 KV heads, a block of 8 rows, the drafter's split budget of its
+        // window and 128 cells): windows of 128..2048 positions on the same splits (the chunks a block folds: about
+        // window / 32 / 17), so the per-call cost against the chunks a block reads; the ring in L2 and out of it
+        {
+            constexpr int QH = 16, QKV = 2, QT = 8;
+            const int64_t qwin = 2048, qcap = qwin + 64, qcells = qwin + 128, pos = 100003;
+            float* qs = dev<float>(basalt::kernels::gqa_decode_scratch_floats(qcells + QT, QT, QH, HD));
+            uint8_t* flush = dev<uint8_t>((size_t) 96 << 20);
+            for (const bool wide_call : {true, false})
+                for (int64_t w : {128LL, 512LL, 1024LL, 2048LL}) {
+                    if (!wide_call && w != qwin) continue;
+                    basalt::kernels::GqaWindowSeg g{bk, bv, pos, QT, pos + QT, w, qcap, false};
+                    for (const bool cold : {false, true}) {
+                        double us = 0;
+                        const int iters = 100;
+                        for (int i = 0; i < iters + 3; ++i) {
+                            if (cold) ck(cudaMemsetAsync(flush, i & 0xff, (size_t) 96 << 20, S), "flush");
+                            cudaEventRecord(e0, S);
+                            if (wide_call) basalt::kernels::gqa_window_attn_segs(dq, QH, QKV, HD, &g, 1, qs, qcells, dout, S, true);
+                            else basalt::kernels::gqa_window_attn(dq, bk, bv, QH, QKV, HD, pos, QT, pos + QT, w, qcap, qs, qcells,
+                                                                  dout, S);
+                            cudaEventRecord(e1, S);
+                            ck(cudaEventSynchronize(e1), "bench");
+                            float ms = 0;
+                            cudaEventElapsedTime(&ms, e0, e1);
+                            if (i >= 3) us += 1e3 * ms;
+                        }
+                        std::printf("bench: Qwen4 DFlash 2 window attention %s, %d rows x a %lld-position window (%d x 128 heads, %d KV), "
+                                    "ring %s: %.2f us\n",
+                                    wide_call ? "wide" : "plain", QT, (long long) w, QH, QKV, cold ? "out of L2" : "in L2", us / iters);
+                    }
+                    {   // calls back to back: the launches queued ahead of the GPU, so no host gap inside a call
+                        const int iters = 200;
+                        cudaEventRecord(e0, S);
+                        for (int i = 0; i < iters; ++i) {
+                            if (wide_call) basalt::kernels::gqa_window_attn_segs(dq, QH, QKV, HD, &g, 1, qs, qcells, dout, S, true);
+                            else basalt::kernels::gqa_window_attn(dq, bk, bv, QH, QKV, HD, pos, QT, pos + QT, w, qcap, qs, qcells,
+                                                                  dout, S);
+                        }
+                        cudaEventRecord(e1, S);
+                        ck(cudaEventSynchronize(e1), "bench");
+                        float ms = 0;
+                        cudaEventElapsedTime(&ms, e0, e1);
+                        std::printf("bench: Qwen4 DFlash 2 window attention %s, %d rows x a %lld-position window, back to back: %.2f us\n",
+                                    wide_call ? "wide" : "plain", QT, (long long) w, 1e3 * ms / iters);
+                    }
+                }
+            cudaFree(qs);
+            cudaFree(flush);
         }
         cudaFree(bk); cudaFree(bv); cudaFree(bs); cudaFree(b8.k); cudaFree(b8.v); cudaFree(b8.ks); cudaFree(b8.vs);
     }

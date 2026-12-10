@@ -89,9 +89,7 @@ uint64_t neg_magnitude(int64_t v) {
     return (uint64_t) (-(v + 1)) + 1u;
 }
 
-void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream& out, int decimals_left = 16) {
-    auto has_min = min_value != (std::numeric_limits<int64_t>::min)();
-    auto has_max = max_value != (std::numeric_limits<int64_t>::max)();
+void build_min_max_int(bool has_min, int64_t min_value, bool has_max, int64_t max_value, std::stringstream& out, int decimals_left = 16) {
 
     auto digit_range = [&](char from, char to) {
         out << "[";
@@ -321,9 +319,11 @@ bool is_reserved_name(const std::string& name) {
         s.insert("root");
         for (const auto& p : primitive_rules()) s.insert(p.first);
         for (const auto& p : string_format_rules()) s.insert(p.first);
+        for (const char* k : {"param-string", "param-string-1", "param-object", "param-array", "param-value", "param-str-esc"})
+            s.insert(k);
         return s;
     }();
-    return reserved.find(name) != reserved.end();
+    return reserved.find(name) != reserved.end() || name.rfind("param-str-", 0) == 0;
 }
 
 const int kMaxPatternDepth = 100;
@@ -494,8 +494,100 @@ struct SchemaConverter::Impl {
     std::unordered_set<std::string> reserved_ref_names;
     std::vector<std::string> errors;
     std::vector<std::string> warnings;
+    std::vector<uint32_t> excl_tag_pts;
+    std::string excl_string_rule, excl_string1_rule, excl_object_rule, excl_array_rule, excl_value_rule;
 
     explicit Impl(bool d) : dotall(d) { rules["space"] = kSpaceRule; }
+
+    static bool is_excl_prim_name(const std::string& name) {
+        return name == "string" || name == "object" || name == "array" || name == "value";
+    }
+
+    static std::string class_hex_escape(uint32_t cp) {
+        if (cp >= 0x80) return cpt_to_utf8(cp);
+        static const char* h = "0123456789abcdef";
+        return std::string("\\x") + h[(cp >> 4) & 0xF] + h[cp & 0xF];
+    }
+
+    void set_excluded_string_tag(const std::string& tag) {
+        excl_tag_pts.clear();
+        excl_string_rule.clear();
+        excl_string1_rule.clear();
+        excl_object_rule.clear();
+        excl_array_rule.clear();
+        excl_value_rule.clear();
+        if (tag.empty()) return;
+        std::vector<uint32_t> pts = utf8_points(tag);
+        if (pts.empty()) return;
+        // Verify full valid UTF-8 round-trip and skip tags containing any character already impossible raw in a JSON string.
+        std::string roundtrip;
+        for (uint32_t cp : pts) {
+            if (cp < 0x20 || cp == 0x7F || cp == '"' || cp == '\\') return;
+            roundtrip += cpt_to_utf8(cp);
+        }
+        if (roundtrip != tag) return;
+        excl_tag_pts = std::move(pts);
+    }
+
+    std::string ensure_excl_string(bool nonempty) {
+        if (!excl_string_rule.empty() && rules.find(excl_string_rule) != rules.end())
+            return nonempty ? excl_string1_rule : excl_string_rule;
+        const size_t n = excl_tag_pts.size();
+        std::vector<uint32_t> alpha;
+        for (uint32_t cp : excl_tag_pts) {
+            if (std::find(alpha.begin(), alpha.end(), cp) == alpha.end()) alpha.push_back(cp);
+        }
+        const std::string esc = add_rule("param-str-esc", "[\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4}");
+        std::string state0_nonempty;
+        for (size_t i = 0; i < n; ++i) {
+            std::vector<std::string> alts;
+            std::string excl_chars;
+            for (uint32_t a : alpha) {
+                std::vector<uint32_t> seen(excl_tag_pts.begin(), excl_tag_pts.begin() + (std::ptrdiff_t) i);
+                seen.push_back(a);
+                size_t k = (std::min)(seen.size(), n);
+                while (k > 0 && !std::equal(excl_tag_pts.begin(), excl_tag_pts.begin() + (std::ptrdiff_t) k,
+                                            seen.end() - (std::ptrdiff_t) k)) {
+                    --k;
+                }
+                if (k == 0) continue;   // folds into the negated class -> param-str-0
+                excl_chars += class_hex_escape(a);
+                if (k == n) continue;   // forbids completing the parameter closing delimiter
+                alts.push_back(gbnf_format_literal(cpt_to_utf8(a)) + " param-str-" + std::to_string(k));
+            }
+            alts.push_back("[^\"\\\\\\x7F\\x00-\\x1F" + excl_chars + "] param-str-0");
+            alts.push_back("[\\\\] " + esc + " param-str-0");
+            if (i == 0) state0_nonempty = join(alts, " | ");
+            alts.push_back("\"\"");
+            add_rule("param-str-" + std::to_string(i), join(alts, " | "));
+        }
+        excl_string_rule = add_rule("param-string", "\"\\\"\" param-str-0 \"\\\"\"");
+        excl_string1_rule = add_rule("param-string-1", "\"\\\"\" (" + state0_nonempty + ") \"\\\"\"");
+        return nonempty ? excl_string1_rule : excl_string_rule;
+    }
+
+    std::string excl_prim(const std::string& name) {
+        if (name == "string") return ensure_excl_string(false);
+        if (excl_value_rule.empty() || rules.find(excl_value_rule) == rules.end()) {
+            const std::string s = ensure_excl_string(false);
+            const std::string num = add_primitive("number", primitive_rules().at("number"));
+            const std::string boo = add_primitive("boolean", primitive_rules().at("boolean"));
+            const std::string nul = add_primitive("null", primitive_rules().at("null"));
+            excl_object_rule = "param-object";
+            excl_array_rule = "param-array";
+            excl_value_rule = "param-value";
+            add_rule(excl_object_rule,
+                     "\"{\" space ( " + s + " \":\" space " + excl_value_rule +
+                         " (\",\" space " + s + " \":\" space " + excl_value_rule + ")* )? space \"}\"");
+            add_rule(excl_array_rule,
+                     "\"[\" space ( " + excl_value_rule + " (\",\" space " + excl_value_rule + ")* )? space \"]\"");
+            add_rule(excl_value_rule,
+                     excl_object_rule + " | " + excl_array_rule + " | " + s + " | " + num + " | " + boo + " | " + nul);
+        }
+        if (name == "object") return excl_object_rule;
+        if (name == "array") return excl_array_rule;
+        return excl_value_rule;
+    }
 
     std::string add_rule(const std::string& name, const std::string& rule) {
         std::string esc_name = sanitize(name);
@@ -526,7 +618,10 @@ struct SchemaConverter::Impl {
         return n;
     }
 
-    std::string prim(const std::string& name) { return add_primitive(name, primitive_rules().at(name)); }
+    std::string prim(const std::string& name) {
+        if (!excl_tag_pts.empty() && is_excl_prim_name(name)) return excl_prim(name);
+        return add_primitive(name, primitive_rules().at(name));
+    }
 
     std::string generate_union_rule(const std::string& name, const std::vector<SchemaPtr>& alt_schemas) {
         std::vector<std::string> rs;
@@ -544,7 +639,7 @@ struct SchemaConverter::Impl {
         } catch (const unsupported_pattern& err) {
             rules = std::move(rules_snapshot);
             warnings.push_back("pattern " + pattern + " is not supported (" + err.what() + "), accepting any string");
-            return add_rule(name, add_primitive("string", primitive_rules().at("string")));
+            return add_rule(name, prim("string"));
         } catch (const invalid_pattern& err) {
             rules = std::move(rules_snapshot);
             errors.push_back("Invalid pattern " + pattern + ": " + err.what());
@@ -929,7 +1024,8 @@ struct SchemaConverter::Impl {
 
     std::string build_object_rule(const std::vector<std::pair<std::string, const SchemaNode*>>& properties,
                                   const std::unordered_set<std::string>& required, const std::string& name,
-                                  const SchemaNode* additional_properties) {
+                                  const SchemaNode* additional_properties, bool in_order = false,
+                                  bool any_order = false) {
         struct OptProp {
             std::string name;
             std::string kv_rule;
@@ -938,6 +1034,7 @@ struct SchemaConverter::Impl {
         std::vector<std::string> required_kv_rules;
         std::vector<OptProp> optional_props;
         std::vector<std::string> prop_names;
+        std::vector<std::pair<std::string, bool>> listed;   // kv rule, required: in the listed order
         for (const auto& kv : properties) {
             const auto& prop_name = kv.first;
             const auto& prop_schema = kv.second;
@@ -945,11 +1042,13 @@ struct SchemaConverter::Impl {
             std::string prop_rule_name = visit(*prop_schema, name + (name.empty() ? "" : "-") + prop_name);
             std::string kv_rule_name = add_rule(name + (name.empty() ? "" : "-") + prop_name + "-kv",
                                                 gbnf_format_literal(JsonValue::quote(prop_name)) + " space \":\" space " + prop_rule_name);
-            if (required.find(prop_name) != required.end()) {
+            const bool is_required = required.find(prop_name) != required.end();
+            if (is_required) {
                 required_kv_rules.push_back(kv_rule_name);
             } else {
                 optional_props.push_back({prop_name, kv_rule_name, false});
             }
+            listed.emplace_back(kv_rule_name, is_required);
             prop_names.push_back(prop_name);
         }
         if (additional_properties) {
@@ -964,6 +1063,81 @@ struct SchemaConverter::Impl {
         }
 
         if (required_kv_rules.empty() && optional_props.empty()) return "\"{\" space \"}\"";
+
+        if (in_order) {
+            // rest(i): the keys from i on after a written key; first(i): the first written key is i or a later one
+            const std::string pre = name + (name.empty() ? "" : "-");
+            const std::string extra = additional_properties ? optional_props.back().kv_rule : "";
+            const size_t n = listed.size();
+            size_t first_required = n;
+            for (size_t i = 0; i < n && first_required == n; i++)
+                if (listed[i].second) first_required = i;
+            std::vector<std::string> rest(n + 1), first(n + 1);
+            if (!extra.empty()) {
+                rest[n] = add_rule(pre + "rest" + std::to_string(n), "( \",\" space " + extra + " )*");
+                first[n] = extra + " " + rest[n];
+            }
+            for (size_t i = n; i-- > 0;) {
+                const std::string& kv = listed[i].first;
+                const std::string tail = rest[i + 1].empty() ? "" : " " + rest[i + 1];
+                rest[i] = add_rule(pre + "rest" + std::to_string(i),
+                                   (listed[i].second ? "\",\" space " + kv : "( \",\" space " + kv + " )?") + tail);
+                if (i > first_required) continue;
+                const std::string open = kv + tail;
+                first[i] = listed[i].second || first[i + 1].empty()
+                               ? open
+                               : add_rule(pre + "first" + std::to_string(i), open + " | " + first[i + 1]);
+            }
+            const std::string body = first_required < n ? first[0] : "( " + first[0] + " )?";
+            return "\"{\" space " + body + " space \"}\"";
+        }
+
+        if (any_order) {
+            // Tool-call JSON objects without a fixed key order: required keys in any order (up to 4, matching
+            // schema.cpp's top-level parameter rule), with optional and additional keys allowed in any order around
+            // them. Declared keys still match their typed rules while additional-k excludes prop_names.
+            const std::string pre = name + (name.empty() ? "" : "-");
+            std::vector<std::string> opt_rules;
+            opt_rules.reserve(optional_props.size());
+            for (const auto& p : optional_props) opt_rules.push_back(p.kv_rule);
+            const std::string opt_union =
+                opt_rules.empty() ? "" : add_rule(pre + "opt", join(opt_rules, " | "));
+            if (required_kv_rules.empty()) {
+                return "\"{\" space ( " + opt_union + " ( \",\" space " + opt_union + " )* )? space \"}\"";
+            }
+            const std::string opt_pre =
+                opt_union.empty() ? "" : add_rule(pre + "opt-pre", "( " + opt_union + " \",\" space )*");
+            const std::string opt_suf =
+                opt_union.empty() ? "" : add_rule(pre + "opt-suf", "( \",\" space " + opt_union + " )*");
+            const std::string pre_sp = opt_pre.empty() ? "" : (opt_pre + " ");
+            const std::string suf_sp = opt_suf.empty() ? "" : (" " + opt_suf);
+            const size_t n = required_kv_rules.size();
+            std::string body;
+            if (n == 1 || n > 4) {
+                for (size_t i = 0; i < n; ++i) {
+                    if (i > 0) body += " \",\" space ";
+                    body += pre_sp + required_kv_rules[i];
+                }
+                body += suf_sp;
+            } else {
+                std::vector<std::string> req_rule((size_t) 1 << n);
+                for (size_t rem = 1; rem < ((size_t) 1 << n); ++rem) {
+                    std::vector<std::string> alts;
+                    for (size_t i = 0; i < n; ++i) {
+                        const size_t bit = (size_t) 1 << i;
+                        if (!(rem & bit)) continue;
+                        if (rem & ~bit) {
+                            alts.push_back(pre_sp + required_kv_rules[i] + " \",\" space " + req_rule[rem & ~bit]);
+                        } else {
+                            alts.push_back(pre_sp + required_kv_rules[i] + suf_sp);
+                        }
+                    }
+                    req_rule[rem] = add_rule(pre + "req" + std::to_string(rem), join(alts, " | "));
+                }
+                body = req_rule[((size_t) 1 << n) - 1];
+            }
+            return "\"{\" space " + body + " space \"}\"";
+        }
 
         std::string rule = "\"{\" space ";
         for (size_t i = 0; i < required_kv_rules.size(); i++) {
@@ -1007,6 +1181,10 @@ struct SchemaConverter::Impl {
     static std::string generate_constant_rule(const JsonValue& value) { return gbnf_format_literal(value.dump()); }
 
     std::string visit_primitive(const std::string& rule_name, const std::string& type) {
+        if (!excl_tag_pts.empty() && is_excl_prim_name(type)) {
+            const std::string r = excl_prim(type);
+            return rule_name == "root" ? add_rule("root", r) : r;
+        }
         return add_primitive(rule_name == "root" ? "root" : type, primitive_rules().at(type));
     }
 
@@ -1123,7 +1301,8 @@ struct SchemaConverter::Impl {
             }
         }
         if (saw_object) {
-            return add_rule(rule_name, build_object_rule(properties, required, name, nullptr));
+            return add_rule(rule_name, build_object_rule(properties, required, name, nullptr,
+                                                         schema.keys_in_order, schema.keys_any_order));
         }
         if (other_branches.empty()) {
             return add_rule(rule_name, prim("value"));
@@ -1144,8 +1323,15 @@ struct SchemaConverter::Impl {
             SchemaNode merged;
             merged.kind = SchemaNode::Integer;
             for (const SchemaNode* b : other_branches) {
-                if (b->minimum > merged.minimum) merged.minimum = b->minimum;
-                if (b->maximum < merged.maximum) merged.maximum = b->maximum;
+                if (b->has_minimum && (!merged.has_minimum || b->minimum > merged.minimum)) {
+                    merged.has_minimum = true;
+                    merged.minimum = b->minimum;
+                }
+                if (b->has_maximum && (!merged.has_maximum || b->maximum < merged.maximum)) {
+                    merged.has_maximum = true;
+                    merged.maximum = b->maximum;
+                }
+                merged.no_integer = merged.no_integer || b->no_integer;
             }
             return visit(merged, name);
         }
@@ -1231,7 +1417,8 @@ struct SchemaConverter::Impl {
                     properties.emplace_back(prop.name, prop.schema.get());
                     if (prop.required) required.insert(prop.name);
                 }
-                return add_rule(rule_name, build_object_rule(properties, required, name, schema.additional_properties.get()));
+                return add_rule(rule_name, build_object_rule(properties, required, name, schema.additional_properties.get(),
+                                                             schema.keys_in_order, schema.keys_any_order));
             }
             case SchemaNode::Tuple: {
                 const auto& items = schema.children;
@@ -1269,6 +1456,10 @@ struct SchemaConverter::Impl {
                         errors.push_back("minLength exceeds maxLength");
                         return "";
                     }
+                    if (!excl_tag_pts.empty() && schema.min_length == 1 && schema.max_length < 0) {
+                        const std::string r = ensure_excl_string(true);
+                        return rule_name == "root" ? add_rule("root", r) : r;
+                    }
                     std::string char_rule = prim("char");
                     int max_len = schema.max_length < 0 ? (std::numeric_limits<int>::max)() : schema.max_length;
                     return add_rule(rule_name, "\"\\\"\" " + build_repetition(char_rule, schema.min_length, max_len) + " \"\\\"\"");
@@ -1276,18 +1467,20 @@ struct SchemaConverter::Impl {
                 return visit_primitive(rule_name, "string");
             }
             case SchemaNode::Integer: {
-                if (schema.minimum == (std::numeric_limits<int64_t>::min)() && schema.maximum == (std::numeric_limits<int64_t>::max)()) {
+                if (schema.no_integer) {
+                    errors.push_back("no int64 value satisfies the bounds");
+                    return "";
+                }
+                if (!schema.has_minimum && !schema.has_maximum) {
                     return visit_primitive(rule_name, "integer");
                 }
-                if (schema.minimum != (std::numeric_limits<int64_t>::min)() &&
-                    schema.maximum != (std::numeric_limits<int64_t>::max)() &&
-                    schema.minimum > schema.maximum) {
+                if (schema.has_minimum && schema.has_maximum && schema.minimum > schema.maximum) {
                     errors.push_back("minimum exceeds maximum");
                     return "";
                 }
                 std::stringstream out;
                 out << "(";
-                build_min_max_int(schema.minimum, schema.maximum, out);
+                build_min_max_int(schema.has_minimum, schema.minimum, schema.has_maximum, schema.maximum, out);
                 out << ")";
                 return add_rule(rule_name, out.str());
             }
@@ -1323,6 +1516,10 @@ std::string SchemaConverter::add_schema(const std::string& name, const SchemaNod
         }
     } scope(*impl_);
     return impl_->visit(schema, name == "root" ? "" : name);
+}
+
+void SchemaConverter::set_excluded_string_tag(const std::string& tag) {
+    impl_->set_excluded_string_tag(tag);
 }
 
 void SchemaConverter::check_errors() {

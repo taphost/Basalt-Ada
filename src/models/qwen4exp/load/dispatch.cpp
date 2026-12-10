@@ -43,7 +43,9 @@ int dispatch(Context& context) {
     auto& mtp = *context.mtp;
     auto& mtp_on = *context.mtp_on;
     auto& dflash2 = *context.dflash2;
-    auto& dflash2_on = *context.dflash2_on;
+    auto& df_on = *context.df_on;
+    auto& dmtp = *context.dmtp;
+    auto& dm_on = *context.dm_on;
     auto& mtp_kv = *context.mtp_kv;
     auto& n_vocab = *context.n_vocab;
     auto& grammar_vocab = *context.grammar_vocab;
@@ -106,7 +108,7 @@ int dispatch(Context& context) {
         tier_spill = {n_file, g.n_layers * g.n_expert, b_file};
         const double total = (double) (b_vram + b_peer + b_ram + b_top + b_file);
         if (total <= 0.0) return;
-        basalt::core::draft_cum_cpu_mb() = (float) ((double) (b_ram + b_top + b_file) / (double) (g.n_layers * g.n_expert) / 1e6);
+        basalt::core::draft_cum_cpu_mb() = (float) ((double) (b_ram + b_top) / (double) (g.n_layers * g.n_expert) / 1e6);
         constexpr double kGiB = 1073741824.0;
         auto pct = [&](uint64_t b) { return 100.0 * (double) b / total; };
         // RAM is the loaded copy (the bytes the loader reports); the top-up added after the load is shown beside it
@@ -119,7 +121,7 @@ int dispatch(Context& context) {
         std::string levers = ", or a smaller quant";
         if (!o.resident_cpu_experts) levers += ", --resident-experts";
         if (o.peer_device < 1) levers += ", gpu 0,1 with gpu-mode peer";
-        if (o.batch > 1) levers += ", fewer --parallel slots";
+        if (o.batch > 1) levers += ", a lower --max-running";
         basalt::program::warn_spill(tier_spill, levers);
     };
     if (o.gpus.cards.size() > 1) {   // the start line after the load: each card's part
@@ -144,7 +146,7 @@ int dispatch(Context& context) {
         const std::string line = basalt::model::gpu_parts_line(o.gpus, parts);
         if (!line.empty()) basalt::log::info("basalt", "%s", line.c_str());
     }
-    if (!o.serve) report_expert_tiers();
+    if (!o.serve && !g.dense()) report_expert_tiers();
     if (o.serve) {
         // read before the declaration below: inside its initializer `context` names the serve context itself
         const uint64_t window_arena_planned = context.window_arena_planned;
@@ -187,7 +189,10 @@ int dispatch(Context& context) {
             .mtp = mtp,
             .mtp_on = mtp_on,
             .dflash2 = dflash2,
-            .df_on = dflash2_on,
+            .df_on = df_on,
+            .window_arena_planned = window_arena_planned,
+            .dmtp = dmtp,
+            .dm_on = dm_on,
             .mtp_kv = mtp_kv,
             .n_vocab = n_vocab,
             .grammar_vocab = grammar_vocab,

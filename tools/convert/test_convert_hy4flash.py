@@ -123,7 +123,7 @@ class Hy4FlashTest(unittest.TestCase):
         self.assertEqual(set(m.names()), {
             "tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/token_type.json", "tokenizer/tokenizer.json",
             "tokenizer/chat_template.jinja", "dense", "dense.index", "experts", "experts.layout", "gguf", "engram",
-            "mtp/dense", "mtp/dense.index", "mtp/gguf", "mtp/experts", "mtp/experts.layout", "meta"})
+            "mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout", "meta"})
         for n in m.names():
             self.assertTrue(m.verify(n), n)
             self.assertEqual(m.section(n)[0] % SECTION_ALIGN, 0, n)
@@ -139,11 +139,6 @@ class Hy4FlashTest(unittest.TestCase):
         self.assertEqual((e["type"], e["type_id"], e["rows"], e["row_bytes"], e["bytes"]), ("F8_E4M3_RAW", 43, ROWS, WIDTH, ROWS * WIDTH))
         self.assertEqual(e["ple.layers"], [1, 11, 21, 31])
         self.assertEqual(meta["mtp"]["layers"], [3])
-        self.assertEqual(meta["mtp"]["sections"],
-                         ["mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout", "mtp/gguf"])
-        self.assertEqual(sorted(meta["mtp"]["tensors"]),
-                         ["blk.3.attn_k_b.weight", "blk.3.attn_norm.weight", "blk.3.ffn_gate_inp.weight",
-                          "blk.3.nextn.eh_proj.weight"])
         self.assertEqual(m.read("engram"), self.raw["per_layer_token_embd.weight"])
 
     def test_experts_layout_lists_the_moe_layers_only(self):
@@ -174,10 +169,6 @@ class Hy4FlashTest(unittest.TestCase):
         self.assertEqual(len(m.read("mtp/experts")), blob * N_EXPERT)
         meta = json.loads(m.read("meta"))
         self.assertEqual(meta["mtp"]["dense_shapes"]["blk.3.attn_k_b.weight"], [64, 2, 2])
-        gg = m.read("mtp/gguf")
-        for n in ("blk.3.attn_k_b.weight", "blk.3.nextn.eh_proj.weight"):
-            info = meta["mtp"]["tensors"][n]
-            self.assertEqual(gg[info["offset"]:info["offset"] + info["bytes"]], self.raw[n])
 
     def test_three_dimensional_native_tensor_flattens_in_the_index_only(self):
         m = self.build()

@@ -21,7 +21,17 @@ std::string profile_key(const basalt::core::Json& meta) {
     const basalt::core::Json* nl = kv->get(arch->s + ".block_count");
     const basalt::core::Json* ne = kv->get(arch->s + ".expert_count");
     if (nl == nullptr || ne == nullptr || nl->type != T::Int || ne->type != T::Int || nl->neg || ne->neg) return {};
-    return arch->s + "-" + std::to_string(nl->u64()) + "x" + std::to_string(ne->u64());
+    uint64_t n_layers = nl->u64();
+    const basalt::core::Json* nn = kv->get(arch->s + ".nextn_predict_layers");
+    if (nn != nullptr && nn->type == T::Int && !nn->neg) {
+        const uint64_t nextn = nn->u64();
+        const basalt::core::Json* iv = kv->get(arch->s + ".full_attention_interval");
+        uint64_t interval = arch->s == "qwen4exp" ? 4 : 0;
+        if (iv != nullptr && iv->type == T::Int && !iv->neg) interval = iv->u64();
+        if (nextn > 0 && n_layers > nextn && (interval == 0 || (n_layers - nextn) % interval == 0))
+            n_layers -= nextn;
+    }
+    return arch->s + "-" + std::to_string(n_layers) + "x" + std::to_string(ne->u64());
 }
 
 std::vector<std::string> shipped_profiles(const std::string& key) {
@@ -34,13 +44,13 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     // Speculation needs the pack's drafter; prompt chunks are sized from what the expert cache can lend; the experts
     // the GPU does not hold go to page-locked RAM when they fit (a plain file mapping when not); the adaptive tier
     // of a server on one card runs a round every window.  An explicit flag always wins.
-    if (!o.spec_given && (!o.mtp.empty() || o.dflash2)) o.spec = 8;
+    if (!o.spec_given && (!o.mtp.empty() || !o.dflash2.empty())) o.spec = 8;
     if (!o.prefill_given) {
         o.prefill_auto = o.prefill_auto_fit = true;
-        o.prefill_auto_max = 32768;
+        o.prefill_auto_max = 65536;
         o.prefill_chunk = o.prefill_auto_max;
     }
-    if (!o.mmap_experts && !o.resident_cpu_experts && o.shared_expert_arena.empty()) {
+    if (!o.mmap_experts && !o.resident_cpu_experts && o.shared_expert_arena.empty() && !o.expert_profile.empty()) {
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
         o.resident_headroom = 0;
     }
@@ -58,6 +68,10 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
 
 std::optional<int> prepare_input_options(Options& o) {
     bool have_tokens = !o.tokens.empty();
+    if (o.prefill_auto && o.expert_profile.empty()) {
+        o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
+        o.prefill_chunk = 2048;
+    }
     if (!have_tokens && o.serve) {   // requests bring their own tokens
         o.tokens = {o.turn_token};
         o.max_new = 1;
@@ -71,21 +85,21 @@ std::optional<int> prepare_input_options(Options& o) {
         return 2;
     }
 
-    if ((o.ple_io != "direct" && o.ple_io != "ram" && o.ple_io != "auto") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
+    if ((o.ple_io != "direct" && o.ple_io != "ram") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
         o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
         basalt::log::error("basalt generate", "invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us");
         return 2;
     }
     if (o.kv.empty()) o.kv = "fp16";
     if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        basalt::log::error("basalt generate", "--kv must be fp16, int8, q4_0 or k8v4");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5") {
+        basalt::log::error("basalt generate", "--kv must be fp16, int8, q4_0, nvfp4, k8v4 or k8v5");
         return 2;
     }
     return std::nullopt;
 }
 
-std::optional<int> validate_generation_options(const Options& o, bool multi_gpu, int min_vram_reserve_mib) {
+std::optional<int> validate_generation_options(const Options& o, bool multi_gpu) {
     // positions, cells and pooled-block indices are cast to int32 on the device path.
     if (o.max_context > 2147483647LL - 8) {
         basalt::log::error("basalt generate", "--max-context must be below 2^31");
@@ -105,11 +119,6 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
     }
     if (!(o.prefill_cpu_share >= 0.0 && o.prefill_cpu_share <= 1.0)) {
         basalt::log::error("basalt generate", "--prefill-cpu-share must be a number from 0 to 1");
-        return 2;
-    }
-    if (o.vram_reserve_given && o.vram_reserve_mib < min_vram_reserve_mib) {
-        basalt::log::error("basalt", "--vram-reserve-mib %d leaves less VRAM free than the engine needs once "
-                             "everything is loaded; the smallest safe value is %d", o.vram_reserve_mib, min_vram_reserve_mib);
         return 2;
     }
     if (o.peer_exclusive && (o.peer_device < 1 || !o.resident_cpu_experts || !o.serve)) {
@@ -151,8 +160,8 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
             basalt::log::error("basalt generate", "--loop currently requires single-GPU execution without layer split");
             return 2;
         }
-        if (o.batch > 0) {
-            basalt::log::error("basalt generate", "--loop does not support --batch > 0 yet");
+        if (o.batch > 1) {
+            basalt::log::error("basalt generate", "--loop does not support --batch > 1 yet");
             return 2;
         }
         if (o.no_capture || o.gpu_only_full || o.gpu_stages || o.stage_timing || o.graph_only || o.no_pool) {
@@ -185,14 +194,14 @@ bool normalize_speculation_options(Options& o) {
         o.spec = 1;   // one-token windows; the verifier is still sized for 2 or more tokens
         o.suffix_draft = 0;
         o.mtp.clear();
-        o.dflash2 = false;
+        o.dflash2.clear();
     }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer (at most the verifier width); the draft policy (basalt/spec/draft_policy.hpp) takes one only where it pays.
     // --suffix-draft 0 turns it off.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
+        o.spec = std::min(o.spec + 2, 8);   // kVerifySegMaxT
     }
     return no_spec;
 }

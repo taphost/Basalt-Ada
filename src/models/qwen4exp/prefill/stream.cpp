@@ -36,8 +36,15 @@ bool Prefill::Run::Chunk::publish_route(int64_t layer) {
 }
 
 bool Prefill::Run::Chunk::start_stream() {
-    // On WDDM (Windows or WSL2), per-layer host readbacks of routing counts serialize batched submissions
-    // (~32 ms/layer), costing far more than the skipped pinned copies save (#1208).
+    // Measured on a Windows 11 WDDM box (RTX 5060 Ti 16 GB on PCIe 3.0, CUDA 13.3): every per-layer
+    // host readback of the routing counts costs ~32 ms regardless of the stream it rides on - D2H alone
+    // with no events (6808 ms), events removed or not, on the compute stream or a side stream waiting
+    // only the routing mark (6827 ms). 48 layers = ~1.5 s per chunk: prefill 5131 ms -> 6816 ms, and
+    // the copies the snapshot saves cannot repay that. The same driver model batches submissions
+    // wherever the platform layer reports that device memory pages out to system memory (Windows
+    // and WSL2), so a readback in the middle of a working queue serializes it there and the
+    // snapshot stays off until a cheaper host view of routing exists; elsewhere the flag is false
+    // and the snapshot path runs unchanged.
     const bool readbacks_stall = basalt::platform::gpu_memory_pages();
     if (!basalt::kernels::loop_adapter().loaded() && stream_all && first_stage && single_chunk && LB == 0 &&
         LE == g.n_layers && !ppc && m.hist_on && !readbacks_stall) {
@@ -95,19 +102,7 @@ bool Prefill::Run::Chunk::start_stream() {
         for (int64_t step = step_hi; step <= n_seq_steps; ++step) {
             seq_start[(size_t) step] = seq.size();
         }
-        std::function<bool(int32_t, int32_t)> skip_cb;
-        if (route_snapshot.counts != nullptr) {
-            int32_t ready_l = -1;
-            skip_cb = [this, ready_l](int32_t layer, int32_t expert) mutable -> bool {
-                if (layer > ready_l) {
-                    if (layer > route_snapshot.recorded.load(std::memory_order_acquire)) return false;
-                    if (cudaEventQuery(route_snapshot.ready[(size_t) layer]) != cudaSuccess) return false;
-                    ready_l = layer;
-                }
-                return route_snapshot.counts[(size_t) layer * (size_t) g.n_expert + (size_t) expert] == 0;
-            };
-        }
-        m.stager->start(std::move(js), std::move(skip_cb));
+        m.stager->start(std::move(js));
     }
     chunk_stager_done.st = stream_all ? m.stager.get() : nullptr;
     peer_async = remote_device >= 0 && m.peer_stage.setup(remote_device, (size_t) MAXBLOB());
@@ -116,9 +111,12 @@ bool Prefill::Run::Chunk::start_stream() {
             const core::OnDevice od(m.device);
             PinnedCopyDecision pinned_copy;
             for (size_t idx = 0; idx < seq.size(); ++idx) {
-                while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
-                    if (a_stop.load(std::memory_order_acquire)) return;
-                    std::this_thread::yield();
+                if (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
+                    (void) cudaStreamQuery(m.copy);
+                    while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
+                        if (a_stop.load(std::memory_order_acquire)) return;
+                        std::this_thread::yield();
+                    }
                 }
                 const StreamEntry& en = seq[idx];
                 const int sl = (int) (idx % (size_t) m.ring);
@@ -132,7 +130,6 @@ bool Prefill::Run::Chunk::start_stream() {
                     });
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-                bool did_copy = !skip;
                 if (!skip) {
                     if (en.pdev != nullptr) {
                         if (peer_async) m.peer_stage.copy(m.stage_dev[sl], en.pdev, bytes, m.copy);
@@ -143,20 +140,17 @@ bool Prefill::Run::Chunk::start_stream() {
                         ++iss_dma;
                     } else {
                         const uint8_t* hb = m.stager->wait(en.job);
-                        if (hb != nullptr) {
-                            cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
-                            m.stager->issued_one(en.job, m.copy);
-                        } else {
-                            m.stager->skipped_one(en.job);
-                            did_copy = false;
-                        }
+                        cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
+                        m.stager->issued_one(en.job, m.copy);
                     }
                 }
                 // Preserve the ring dependency even when routing proves the copy is unnecessary.
                 cudaEventRecord(m.copied[sl], m.copy);
+                // Flush the copy stream periodically so queued copies and their events reach the compute stream.
+                if ((idx & 15) == 15 || idx + 1 == seq.size() || en.job >= 0) (void) cudaStreamQuery(m.copy);
                 m.stage_live[sl] = true;
                 iss_ms += ms_since(th);
-                if (did_copy) ++iss_streamed;
+                if (!skip) ++iss_streamed;
                 a_issued.store(idx + 1, std::memory_order_release);
             }
         });

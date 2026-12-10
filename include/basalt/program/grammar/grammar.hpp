@@ -3,7 +3,7 @@
 // Grammar::parse reads GBNF text (rules, literals, [] classes, groups, * + ? {m,n}, '.', comments, token references
 // <[id]> / !<[id]> / <name>). A GrammarState holds
 // the set of live parse stacks and answers: does this token's byte string keep the output inside the language
-// (allows), advance over it (accept), and which vocabulary entries are allowed next (fill_mask). A state is a small
+// (allows), advance over it (accept), and which vocabulary entries are allowed next (fill_bitmask_view). A state is a small
 // value: copying it is the clone/rewind. Lazy states stay inactive, allowing everything, until a trigger string is seen
 // or a trigger token is accepted or a trigger pattern (regex) matches; the trigger text itself is then fed to the grammar.
 //
@@ -154,18 +154,18 @@ public:
     /// Whether an end token is allowed now.
     bool allows_end() const { return accepting(); }
 
+    /// Number of uint32_t words needed for a packed bitmask over `n_vocab` tokens.
+    static constexpr size_t bitmask_words(size_t n_vocab) { return (n_vocab + 31u) / 32u; }
     /// UTF-8 bytes uniquely forced by every live parse stack from this state (empty if inactive, dead, accepting,
     /// mid-codepoint, or if multiple continuations exist). Stops at `max_bytes`.
     std::string forced_prefix(size_t max_bytes = 64) const;
     /// True when every live parse stack requires the same <[id]> token next (active, not accepting, not mid-codepoint).
     bool forced_token(int32_t& token_id) const;
 
-    static constexpr size_t bitmask_words(size_t n_vocab) { return (n_vocab + 31u) / 32u; }
-
-    /// Bit (id & 31) of word (id >> 5) is 1 iff the grammar allows vocabulary entry `id` next (padding bits in the
-    /// final word above `vocab.size()` are 0); end tokens follow accepting(). Inactive: all vocab entries allowed.
-    /// Returns a pointer valid until the next GrammarState::fill_bitmask_view() call on this grammar or any clone;
-    /// cache hits return the cached mask without copying into `scratch`.
+    /// Packed allow bitmask (bit `id & 31` of word `id >> 5` is 1 iff `id` is allowed; padding bits past vocab.size()
+    /// are 0; end tokens follow accepting(); inactive allows all tokens except those that trigger and immediately fail).
+    /// Returns a direct pointer into the shared mask cache on hit without copying into `scratch`. The pointer stays valid
+    /// until the next fill_bitmask_view call on this state or a clone sharing its arena.
     const uint32_t* fill_bitmask_view(const Vocab& vocab, std::vector<uint32_t>& scratch, bool use_cache = true) const;
 
     /// A copy to rewind to: the arena of interned stacks is shared, so this is cheap.

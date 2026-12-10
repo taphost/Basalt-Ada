@@ -53,24 +53,26 @@ int main() {
     }
 
 #if defined(_WIN32)
-    {
-        PROCESSOR_NUMBER target{};
-        GetCurrentProcessorNumberEx(&target);
-        const int cpu = target.Group * 64 + target.Number;
-        std::promise<void> start;
-        auto ready = start.get_future();
-        int observed = -1;
-        std::thread worker([&] {
-            ready.wait();
-            observed = current_cpu();
-        });
-        check(!pin_thread_to_cpus(worker, {}), "Windows rejects an empty processor set");
-        check(!pin_thread_to_cpus(worker, {cpu, cpu + 64}), "Windows rejects a set spanning processor groups");
-        const bool pinned = pin_thread_to_cpus(worker, {cpu});
-        start.set_value();
-        worker.join();
-        check(pinned && observed == cpu, "Windows pins a worker thread to a requested logical CPU");
-    }
+    PROCESSOR_NUMBER target{};
+    GetCurrentProcessorNumberEx(&target);
+    const int cpu = target.Group * 64 + target.Number;
+    std::promise<void> start;
+    auto ready = start.get_future();
+    int observed = -1;
+    std::thread worker([&] {
+        ready.wait();
+        observed = current_cpu();
+    });
+    check(!pin_thread_to_cpus(worker, {}), "Windows rejects an empty processor set");
+    check(!pin_thread_to_cpus(worker, {cpu, cpu + 64}), "Windows rejects a set spanning processor groups");
+    check(pin_thread_to_cpus(worker, {cpu}), "Windows pins a worker to the requested logical processor");
+    GROUP_AFFINITY actual{};
+    check(GetThreadGroupAffinity(worker.native_handle(), &actual) &&
+              actual.Group == target.Group && actual.Mask == (KAFFINITY(1) << target.Number),
+          "Windows reports the requested worker affinity");
+    start.set_value();
+    worker.join();
+    check(observed == cpu, "the pinned worker runs on the requested logical processor");
 #endif
 
 #if defined(__linux__)

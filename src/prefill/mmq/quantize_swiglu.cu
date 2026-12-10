@@ -79,10 +79,17 @@ static __global__ void swiglu_clamped_quantize_exact_mmq_q8_1(
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
     }
 
-    const float d = __fdividef(amax, 127.0f);
+    float d = 0.0f;
     char4 q = make_char4(0, 0, 0, 0);
-    if (amax != 0.0f) {
-        const float d_inv = __fdividef(127.0f, amax);
+    if (amax > 0.0f) {
+        float d_inv = __fdividef(127.0f, amax);
+        d = __fdividef(1.0f, d_inv);
+        if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+            if (d > basalt::kernels::kHalfMax) {
+                d = basalt::kernels::kHalfMax;
+                d_inv = __fdividef(1.0f, d);
+            }
+        }
         q.x = mmq_q8_clamp_exact(xi.x * d_inv);
         q.y = mmq_q8_clamp_exact(xi.y * d_inv);
         q.z = mmq_q8_clamp_exact(xi.z * d_inv);

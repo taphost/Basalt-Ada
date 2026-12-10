@@ -5,9 +5,9 @@
 
 #include <cuda_runtime_api.h>
 
-#include <cstddef>
-
 #include "basalt/log.hpp"
+
+#include <cstddef>
 
 namespace basalt::core {
 
@@ -44,6 +44,15 @@ inline cudaError_t device_copy(void* dst, const void* src, size_t count, cudaMem
     if (e != cudaSuccess || kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDeviceToDevice || !any_integrated_device())
         return e;
     return cudaStreamSynchronize(nullptr);   // the default stream: the staged bytes have reached the device
+}
+
+/// Drains the latched CUDA error and reports it under `what`: true when the latch was empty.  The latch holds
+/// the first error since the last drain, so the checkpoints bound the interval an error belongs to.
+inline bool cuda_drain_error(const char* what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e == cudaSuccess) return true;
+    basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
+    return false;
 }
 
 /// A checkpoint: the whole device synchronized, then the latch drained.  An error that surfaced since the last

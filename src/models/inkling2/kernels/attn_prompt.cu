@@ -24,9 +24,6 @@
 namespace basalt::models::inkling2 {
 namespace {
 
-__device__ __forceinline__ int64_t i64_max(int64_t a, int64_t b) { return a > b ? a : b; }
-__device__ __forceinline__ int64_t i64_min(int64_t a, int64_t b) { return a < b ? a : b; }
-
 constexpr int kPos = 64;                  // positions a block
 constexpr int kWarpsPerHead = kPos / 16;  // 16 positions a warp
 constexpr int kWarps = 3 * kWarpsPerHead;
@@ -291,7 +288,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
     const int g = lane >> 2, tq = lane & 3;
     const int n_pos_blk = (int) gridDim.x;
     const int cta = (int) blockIdx.y * n_pos_blk + (int) blockIdx.x;
-    const int64_t kv_span = a.window > 0 ? i64_min(a.pos0 + rows, (int64_t) a.window + rows) : (a.pos0 + rows);
+    const int64_t kv_span = a.window > 0 ? min(a.pos0 + rows, (int64_t) a.window + rows) : (a.pos0 + rows);
     const int kv_grp = (kv_span <= 16384) ? kKvHeads : (kv_span <= 49152 ? 2 : 1);
     const int super = cta / (n_pos_blk * kv_grp);
     const int rem_cta = cta - super * (n_pos_blk * kv_grp);
@@ -305,7 +302,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
     const int ia = i0 + jw + g, ib = ia + 8;
     const bool va = ia < rows, vb = ib < rows;
     const int64_t hi = a.pos0 + min(rows, i0 + kPos) - 1;
-    const int64_t lo = a.window > 0 ? i64_max(0, q0 - a.window + 1) : 0;
+    const int64_t lo = a.window > 0 ? max((int64_t) 0, q0 - a.window + 1) : 0;
 
     uint32_t qf[kHeadDim / 16][4];
     {
@@ -334,7 +331,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
 
     int64_t k_first = (lo / kKeys) * kKeys;
     if (a.window == 0) {
-        const int64_t k_fast_end = i64_min(a.pos0 - kKeys, q0 - kExtent - (kKeys - 1));
+        const int64_t k_fast_end = min(a.pos0 - kKeys, q0 - kExtent - (kKeys - 1));
         const int n_fast = (k_fast_end >= k_first) ? (int) ((k_fast_end - k_first) / kKeys + 1) : 0;
         if (n_fast >= kFarStages) {
             if constexpr (K == KvKind::F16) {

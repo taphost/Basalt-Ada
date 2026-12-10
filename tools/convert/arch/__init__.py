@@ -48,6 +48,14 @@ class Arch:
         """A quantized tensor the engine reads from the source bytes as they are."""
         return self.form_of(name) is None
 
+    def needs_q8_proj(self, name: str, type_name: str, shape) -> bool:
+        """A float dense projection the engine only reads in quantized form (rounded to Q8_0 under --compat-bf16)."""
+        return False
+
+    def split_source(self, model, kv: dict) -> None:
+        """Rewrites the source model's tensor table before anything reads it (a weight a converter stored merged is two tensors
+        of the pack)."""
+
     def mtp_layers(self, kv: dict) -> list[int]:
         """Layers of the source that are the drafter's: written to mtp/* sections instead of the main ones."""
         return []
@@ -80,5 +88,5 @@ def register(arch: Arch, *names: str) -> None:
 
 def for_architecture(name) -> Arch:
     """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
-    from . import qwen4exp, deepseek41, hy4flash, bailingmoe3  # noqa: F401  (register themselves)
+    from . import qwen4exp, deepseek41, hy4flash, glm5next  # noqa: F401  (register themselves)
     return REGISTRY.get(name) or REGISTRY["qwen4exp"]

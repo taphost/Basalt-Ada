@@ -79,19 +79,6 @@ class RetireCase(unittest.TestCase):
         self.assertEqual(lines.script, [])                      # the deadline fired on the read, not on exhaustion
         self.assertIn("wait", eng.stopped)                      # this exit stops the child too
 
-    def test_per_image_ok_resets_deadline_and_invokes_on_ok(self):
-        from unittest import mock
-        eng, _ = self._engine([("line", "ENC OK 7 2 2 5"), ("line", "ENC OK 9 3 3 6")])
-        # t=0.0: initial deadline=1.0; t=0.8: image 0 arrives -> resets deadline to 1.8; t=1.5: image 1 arrives (<1.8)
-        clock = iter([0.0, 0.0, 0.8, 0.8, 1.5, 1.5])
-        seen: list[tuple[int, str]] = []
-        with mock.patch("serve.engine.process.time.monotonic", lambda: next(clock, 1.5)):
-            got = eng.encode_images([("a.img", "a.part"), ("b.img", "b.part")], timeout=1.0,
-                                    on_ok=lambda idx, ok: seen.append((idx, ok)))
-        self.assertEqual(got, ["OK 7 2 2 5", "OK 9 3 3 6"])
-        self.assertEqual(seen, [(0, "OK 7 2 2 5"), (1, "OK 9 3 3 6")])
-        self.assertFalse(eng.ended)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -26,6 +27,8 @@ struct Verifier::WindowRecorder {
     bool gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split);
     bool qsa(int64_t l, const LayerView& v, bool read_q8);
     bool post(int64_t step);
+    bool dense_ffn(int64_t l, const LayerView& v);   // a dense model's feed-forward in place of the router, the experts and the combine
+    bool layer_tail(int64_t step);                    // after the layer's output: the last layer's write, a control vector
     bool head();
     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }
     void stamp(int64_t step, int i) const {
@@ -54,14 +57,16 @@ struct Verifier::WindowRecorder {
     const int64_t HS = (int64_t) kernels::NG_HIST * kernels::ple_hc_dim();
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && v_.ple_stage();
-    const bool dm = v_.dm_ != nullptr && (!v_.batch_rec_ || v_.batch_dm_);   // the device-planned tail (one group)
-    // each hyper-connection read (and the FFN read's router on 512-expert Flash-Next) as one kernel; the next read's
-    // w_norm is prefetched into L2 at its end. Built for Flash-Next (2560/320) and Qwen4-35B-A3B (2048/256).
-    const bool dec_hc = kernels::hc_fused_supported() && g.hc == 4 &&
-                        ((g.n_embd == 2560 && g.hc_lr == 320) || (g.n_embd == 2048 && g.hc_lr == 256));
+    const bool dm = v_.tail_on() && (!v_.batch_rec_ || (v_.batch_dm_ && T <= v_.dm_rows_));   // the device-planned tail (one group; a batch window of more rows than it holds plans on the host)
+    // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
+    // L2 at its end
+    // (the fused read is built for Flash-Next's widths only)
+    // the fused read: Flash-Next's widths, and the 2048-wide shape's build of it (no router there)
+    const bool dec_hc = kernels::hc_fused_supported() && !g.dense() &&
+                        (basalt::models::qwen4exp::shape_is_flash() ||
+                         basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
     // on sm_89 (no PDL), fusing the FFN read + router on 512-expert Flash-Next delays shared_expert fork; on
     // 256-expert Qwen4-35B-A3B the FFN read has no fused router so shared_expert still forks immediately after it.
-    // BASALT_HC_FFN=0/1 overrides for A/B benchmarking.
     const bool dec_hc_ffn = dec_hc && [] (int64_t ne) {
         if (const char* e = std::getenv("BASALT_HC_FFN")) return e[0] != '0';
         return (BASALT_CUDA_CC >= 90) || (ne != 512);
@@ -86,6 +91,8 @@ struct Verifier::WindowRecorder {
     bool ring_fork = false;   // the group's ring stream is joined in post
     int mid_ord = 0;   // the mid chain's launches so far in this graph
     bool glue_on = false;   // post's gate/up launch plans the group's VRAM share
+    bool comb_def = false;   // post left the routed experts' combine to the next layer's first read (or flush_comb)
+    void flush_comb();
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
 

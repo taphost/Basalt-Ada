@@ -57,11 +57,14 @@ inline constexpr uint64_t kNoCacheComplement = ~uint64_t{0};
 
 /// Build compact offsets for experts absent from both the primary GPU cache and an optional second GPU tier.
 /// Kept CPU-only so selection and byte accounting can be tested without initializing a GPU.
+/// `expert_bytes`, when given ([layer * n_expert + expert]), packs each expert's exact size instead of the layer's slot
+/// stride; the offsets stay the experts' places in the compact copy.
 bool make_cache_complement_plan(
     int64_t n_layers, int64_t n_expert, const std::vector<uint64_t>& layer_blob_bytes,
     const std::vector<std::pair<int32_t, int32_t>>& primary_gpu_pairs,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs,
-    std::vector<uint64_t>& offsets, uint64_t& bytes, std::string& err);
+    std::vector<uint64_t>& offsets, uint64_t& bytes, std::string& err,
+    const std::vector<uint64_t>* expert_bytes = nullptr);
 
 /// Resolve one blob through the compact copy when present, otherwise preserve its exact mapped-file fallback.
 const uint8_t* cache_complement_blob_or_fallback(
@@ -305,7 +308,7 @@ public:
         LoadPlan& reads, const ExpertCache& cache, std::string& err, bool pin = true,
         const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs = {}, int64_t lend_from_slot = -1,
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
-        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr);
+        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool allow_empty = false);
     bool finish_complement(bool unbuffered, std::string& err);
     /// The bytes of a planned copy its step registers with the driver once its reads have landed (0 when there is none
     /// or it is registered): a tier sized before then leaves their mapping free (pin_mapping_bytes).
@@ -319,8 +322,6 @@ public:
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_allocation_pinned() const { return complement_allocation_.allocation_pinned(); }
     bool complement_ready() const { return complement_ready_; }
-    /// Whether the copy holds every expert no GPU tier holds, so none is read from the files.
-    bool complement_whole() const { return complement_ready_ && complement_whole_; }
     uint64_t locked_bytes() const { return complement_locked_; }
     /// SLEEP and WAKE: the RAM copy's registration with the driver.  `unpin_complement` drops it, so a process
     /// checkpoint does not map the whole copy into every context again on restore; false (nothing changed) when the
@@ -443,6 +444,16 @@ private:
     struct DirectDecode;
     std::unique_ptr<DirectDecode> direct_decode_;
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
+    /// The blob's exact bytes, and its offset in the mapped section: per expert for a v8 layer, else the slot stride.
+    uint64_t blob_bytes_at(int64_t layer, int64_t expert) const {
+        return expert_bytes_.empty() ? layer_blob_bytes_[(size_t) layer]
+                                     : expert_bytes_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+    }
+    uint64_t blob_off_at(int64_t layer, int64_t expert) const {
+        return layer_offsets_[(size_t) layer] +
+               (expert_bytes_.empty() ? (uint64_t) expert * layer_blob_bytes_[(size_t) layer]
+                                      : expert_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert]);
+    }
     /// The blob's bytes from the mapped file into `dst`.
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
     static constexpr uint64_t kNoComplement = detail::kNoCacheComplement;
@@ -457,6 +468,8 @@ private:
     int64_t n_expert_ = 0;
     uint64_t mapped_bytes_ = 0;
     std::vector<uint64_t> layer_offsets_, layer_blob_bytes_;
+    /// v8: [layer * n_expert + expert] exact bytes and offsets inside the layer; empty for a uniform model.
+    std::vector<uint64_t> expert_bytes_, expert_off_;
     void* complement_arena_ = nullptr;
     const uint8_t* complement_host_ = nullptr;
     RamAllocation complement_allocation_;
@@ -491,7 +504,6 @@ private:
     uint64_t complement_pin_limit_ = 0;
     uint64_t complement_lock_off_ = 0;        ///< the working-set lock covers [lock_off, lock_off + locked)
     bool complement_ready_ = false;
-    bool complement_whole_ = false;           ///< every expert outside the GPU tiers has a place in the copy
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
     /// What finish_complement needs of plan_cache_complement's choices once the reads have landed.
