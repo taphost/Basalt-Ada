@@ -415,6 +415,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         // gdn_commit_layers_dyn_kernel use 168 regs x 256 threads (43,008 / 65,536 regs per SM = 1 block/SM), so
         // fin_blocks_ == sms can starve cm_ and deadlock waiting on ctl_word(ctl, set, 3) (commit finisher: kind 3).
         fin_blocks_ = std::max(1, sms - std::min(4, sms / 2));
+        commit_seg_blocks_ = std::max(1, std::min(kCommitSegBlocks, sms * 3 / 4));
         // Qwen4-35B-A3B's windows of five to eight rows take the mid chain on every card (bitwise the three kernels it
         // replaces there, and faster); Flash-Next's keep them at 160 SMs or more
         mid_max_t_ = sms < 160 || basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape

@@ -165,6 +165,10 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
+#if BASALT_CUDA_CC < 90
+    std::printf("SKIP: gdn_seg_split_parity requires sm_90+ thread-block clusters\n");
+    return 77;
+#endif
     cudaStreamCreate(&S0);
     const Geo big{5120, 16, 48}, small{2560, 16, 32};
     const std::vector<std::vector<int>> mixes = {{1, 1}, {5, 3}, {8, 8}, {2, 14}, {16}, {4, 4, 4}, {9, 7}};

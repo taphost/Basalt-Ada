@@ -670,11 +670,12 @@ bool i8_wide_identity(const Case& a, const Case* b, cudaStream_t s) {
 }
 
 int main(int argc, char** argv) {
-    int dev = 0, major = 0;
+    int dev = 0, major = 0, minor = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    if (major < 9) {
-        std::printf("dense_tc needs thread-block clusters; skipped\n");
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    if (major < 8 || (major == 8 && minor < 6)) {
+        std::printf("dense_tc needs sm_86+; skipped\n");
         return 77;
     }
     cudaStream_t s;

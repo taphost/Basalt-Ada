@@ -1580,9 +1580,6 @@ bool dense_tc_supported(int t, int n_in) noexcept {
 
 bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
     if (w == nullptr || n_out < 1 || ((uintptr_t) w & 3) != 0) return false;
-#if BASALT_CUDA_CC < 90
-    if (t == 21) return false;
-#endif
     return dense_tc_supported(t, n_in);
 }
 
@@ -1602,6 +1599,7 @@ DenseTcLayout dense_tc_layout(int type, int n_in, int n_out, const void* w) noex
         case 11: return layout_of<11>(w, n_in, n_out);
         case 42: return layout_of<42>(w, n_in, n_out);
         case 8: return layout_of<8>(w, n_in, n_out);
+        case kNativeI8Row: return layout_of<kNativeI8Row>(w, n_in, n_out);
         default: return layout_of<23>(w, n_in, n_out);
     }
 }
@@ -1635,12 +1633,10 @@ static void dense_tc_tile(int type, const void* w, const void* x, float* y, int 
 // come from L2 after the first tile): a column's bits do not depend on its tile.
 void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
     // int8-row weights: every window width in dense_sk's tiles, so a row's bits do not depend on the window it is in
-#if BASALT_CUDA_CC >= 90
     if (type == kNativeI8Row && dense_sk_supported(n_in, ncols, n_out, 0, w, nullptr, x)) {
         dense_sk(w, y, n_out, nullptr, nullptr, 0, x, n_in, ncols, stream);
         return;
     }
-#endif
     if (type == 8 && ncols > kMaxCols && dense_sk_q8_supported(n_in, ncols, n_out, 0, w, nullptr, x)) {
         const DenseTcLayout lay = layout_of<8>(w, n_in, n_out);
         if (lay != DenseTcLayout::one || ncols > 16) {
@@ -1669,9 +1665,6 @@ bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
         return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row;
     };
     if (!ok(t0) || !ok(t1) || n_in <= 0 || n_in % 512 != 0) return false;
-#if BASALT_CUDA_CC < 90
-    if (t0 == 21 || t1 == 21) return false;
-#endif
     const int tb = 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
     return 128 + 8 * 16 * kMaxCols * 4 + 2048 + 2 * tb <= 99 * 1024;
 #else
@@ -1730,12 +1723,10 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
 
 void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
                    const void* x_q8_1, int n_in, int ncols, void* stream) {
-#if BASALT_CUDA_CC >= 90
     if (t0 == kNativeI8Row && t1 == kNativeI8Row && dense_sk_supported(n_in, ncols, n_out0, n_out1, w0, w1, x_q8_1)) {
         dense_sk(w0, y0, n_out0, w1, y1, n_out1, x_q8_1, n_in, ncols, stream);
         return;
     }
-#endif
     if (t0 == 8 && t1 == 8 && ncols > kMaxCols && dense_sk_q8_supported(n_in, ncols, n_out0, n_out1, w0, w1, x_q8_1)) {
         dense_sk_q8(DenseTcLayout::tile, w0, y0, n_out0, w1, y1, n_out1, x_q8_1, n_in, ncols, stream);
         return;
