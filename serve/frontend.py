@@ -951,14 +951,16 @@ def param_end(text: str, final: bool = False, name: str | None = None) -> int:
 
 def call_end(text: str, final: bool = False) -> int:
     """Where a call body ends: the `</tool_call>` after its own `</function>` (found via param_end); -1: incomplete.
-    A body not in the call format ends at the first `</tool_call>`."""
+    A body not in the call format, or whose function name never closes, ends at the first `</tool_call>`."""
     s = text.lstrip()
     pos = len(text) - len(s)
     if not s.startswith("<function="):
         return text.find(CALL_END) if not "<function=".startswith(s) else -1
     gt = text.find(">", pos)
-    if gt < 0:
-        return -1
+    ce = text.find(CALL_END)
+    if gt < 0 or (ce >= 0 and gt > ce):
+        # the name's `>` is missing or sits after the first call close: the body is not a call, it ends at the close
+        return ce
     pos = gt + 1
     while True:
         rest = text[pos:]

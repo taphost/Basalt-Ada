@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from serve.engine.mock import MockEngine
-from serve.frontend import CALL_END, CALL_START, ChatTemplate, OutputParser
+from serve.frontend import CALL_END, CALL_START, ChatTemplate, FUNC_START, OutputParser, THINK_END
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -127,6 +127,26 @@ class CallInsideTheThinking(unittest.TestCase):
                 _, evs = parse(text, width)
                 self.assertEqual([c.name for c in calls(evs)], ["bash"])
                 self.assertEqual(joined(evs, "reasoning"), "I will use <tool_call> here\n")
+
+    def test_a_malformed_call_inside_the_thinking_is_rethrown_as_thinking(self):
+        # the name never closes: the body ends at the first call close, the parse fails, and the raw tags come back
+        # as reasoning so the rest of the thinking and the answer still parse
+        raw = CALL_START + "\n" + FUNC_START + "bash\n" + CALL_END
+        text = "plan\n" + raw + "\nmore\n" + THINK_END + "\n\nanswer"
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                _, evs = parse(text, width)
+                self.assertEqual(calls(evs), [])
+                # the newline after the rethrown tags is the lead strip after a call
+                self.assertEqual(joined(evs, "reasoning"), "plan\n" + raw + "more\n")
+                self.assertEqual(joined(evs, "content"), "answer")
+
+    def test_a_malformed_call_in_the_answer_is_rethrown_as_text(self):
+        raw = CALL_START + "\n" + FUNC_START + "bash\n" + CALL_END
+        p = OutputParser(thinking=False, tools=TOOLS, stream_tools=False)
+        evs = p.feed("answer " + raw + " tail") + p.finish()
+        self.assertEqual(calls(evs), [])
+        self.assertEqual(joined(evs, "content"), "answer " + raw + " tail")
 
 
 class ReplyThatEndsInItsCall(unittest.TestCase):
