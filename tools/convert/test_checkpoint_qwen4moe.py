@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import checkpoint as C  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q  # noqa: E402
-from model_file import ModelFile  # noqa: E402
+from model_file import ModelFile, ModelWriter  # noqa: E402
 from test_checkpoint import bf16, needs_regex, write_safetensors  # noqa: E402
 
 FIXTURE = json.loads((Path(__file__).resolve().parent / "testdata" / "qwen4moe_tiny.json").read_text())
@@ -790,6 +790,29 @@ class DenseInt8Test(unittest.TestCase):
                 b_, o_ = ModelFile(str(built)), ModelFile(str(other))
                 for name in b_.names():
                     self.assertEqual(o_.read(name), b_.read(name), (q, name))
+            # a --gguf-built pack has no conversion record for per_layer_token_embd.weight: --splice --ple-q appends one
+            gguf_like, gguf_spliced = Path(tmp) / "gguf-like.basalt", Path(tmp) / "gguf-spliced.basalt"
+            shutil.copyfile(stale, gguf_like)
+            gmeta = json.loads(ModelFile(str(gguf_like)).read("meta"))
+            gmeta["conversions"]["tensors"] = [c for c in gmeta["conversions"]["tensors"]
+                                               if c.get("name") != "per_layer_token_embd.weight"]
+            gf = ModelFile(str(gguf_like))
+            gw = ModelWriter(str(gguf_spliced))
+            for sec in gf.names():
+                if sec == "meta":
+                    gw.add_bytes("meta", json.dumps(gmeta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                else:
+                    off, sz = gf.section(sec)
+                    gw.add_file(sec, str(gguf_like), off, sz)
+            gw.close()
+            shutil.move(gguf_spliced, gguf_like)
+            self.convert(tmp, "--splice", gguf_like, "--ple-q", "iq4_nl", "--checkpoint", d, "--out", gguf_spliced)
+            gs = ModelFile(str(gguf_spliced))
+            gs_meta = json.loads(gs.read("meta"))
+            ple_recs = [c for c in gs_meta["conversions"]["tensors"] if c.get("name") == "per_layer_token_embd.weight"]
+            self.assertEqual(len(ple_recs), 1)
+            self.assertEqual(gs_meta["tensors"]["per_layer_token_embd.weight"]["type"], "IQ4_NL")
+            self.assertEqual(gs.read("gguf"), a.read("gguf"))
 
     def test_rounding_against_the_stored_scale(self):
         x = np.zeros((2, 256), np.float32)

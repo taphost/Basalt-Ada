@@ -99,7 +99,7 @@ class DeepSeek41(Arch):
         tail = rest.strip("-_. ") if not rest or rest[0] in "-_. " else ""   # the base must end at a boundary
         return f"{base} {tail}" if tail else base
 
-    def check(self, kv, own):
+    def check(self, kv, own, tensors=None):
         from model_sections import ConvertError
         t = own.get(ENGRAM_TENSOR)
         if t is None:

@@ -48,7 +48,7 @@ bool parse_gpu_mode(const std::string& text, GpuMode& out, std::string& err);
 
 /// Whether the card can be the main card: compute capability 12.0, or unknown (nothing to check against).
 bool gpu_main_supported(const GpuCard& c);
-/// Whether the card can be a second card: as the main card, or 8.9 in a build with -DPEER_ADA=ON.
+/// Whether the card can be a second card: as the main card, 8.9 in -DPEER_ADA=ON, or 8.6 in -DPEER_AMPERE=ON.
 bool gpu_peer_supported(const GpuCard& c);
 
 /// "GPU 1 (RTX 5060 Ti)": the visible number the user types, and the name when known.

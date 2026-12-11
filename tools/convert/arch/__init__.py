@@ -74,7 +74,7 @@ class Arch:
         """Keys added to `meta`: `tensors` are the `gguf` tensors' entries, `own` the own-section tensors' ones."""
         return {}
 
-    def check(self, kv: dict, own: dict) -> None:
+    def check(self, kv: dict, own: dict, tensors: dict | None = None) -> None:
         """Raise ConvertError when the source does not fit this architecture."""
 
 

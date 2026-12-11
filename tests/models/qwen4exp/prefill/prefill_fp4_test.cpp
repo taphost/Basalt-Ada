@@ -818,7 +818,47 @@ int parity(cudaStream_t s) {
     bool split_ok = split_equivalence("routing A (2 hot experts)", L, x_dev.as<float>(), blob, s);
     split_ok &= split_equivalence("routing B (5 hot experts)", Lb, x_dev.as<float>(), blob, s);
     const bool edge_ok = edge_activations(host, blob, s);
-    const bool ok = split_ok && edge_ok && fe.rms <= 0.2 && fm.rms <= 0.2 && grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
+    bool f16_tok_ok = true;
+    {
+        std::vector<uint16_t> x16_h(x.size());
+        for (size_t i = 0; i < x.size(); ++i) x16_h[i] = ggml_fp32_to_fp16(x[i]);
+        Dev x16(x16_h.size() * 2), a4_f16(fp4::token_bytes(T, N)), gs_f16((size_t) T * 4), h_f16((size_t) rows * FF * 4);
+        ck(cudaMemcpyAsync(x16.p, x16_h.data(), x16.bytes, cudaMemcpyHostToDevice, s), "x16");
+        ck(cudaMemsetAsync(gs_f16.p, 0, gs_f16.bytes, s), "clr gs_f16");
+        ck(cudaMemsetAsync(h_f16.p, 0, h_f16.bytes, s), "clr h_f16");
+        fp4::quantize_tokens_f16(x16.as<uint16_t>(), T, N, N, a4_f16.p, gs_f16.as<float>(), s);
+        ck(cudaMemcpyAsync(b.bounds.p, L.bh.data(), L.bh.size() * 4, cudaMemcpyHostToDevice, s), "bounds f16");
+        for (size_t j0 = 0; j0 < L.order.size(); j0 += GROUP) {
+            const size_t j1 = std::min(L.order.size(), j0 + GROUP);
+            int64_t maxr = 0;
+            for (size_t i = j0; i < j1; ++i) maxr = std::max<int64_t>(maxr, L.cnt[(size_t) L.order[i]]);
+            fp4::Product gu;
+            for (size_t q = j0; q < j1; ++q) gu.blob[q - j0] = blob[(size_t) L.order[q]];
+            gu.w_off = 0; gu.w_rows = 1280; gu.w_cols = N; gu.n = (int) (j1 - j0);
+            gu.a4 = a4_f16.p; gu.gs = gs_f16.as<float>(); gu.ids = src_dev.as<int32_t>(); gu.tokens = T;
+            gu.bounds = b.bounds.as<int32_t>() + j0; gu.swiglu = true; gu.tail_off = TAIL_OFF;
+            gu.dst = h_f16.as<float>(); gu.ld_dst = FF; gu.max_rows = maxr;
+            fp4::run(gu, s);
+        }
+        ck(cudaStreamSynchronize(s), "sync f16_tok");
+        const std::vector<float> gs_h = download(gs_f16, (size_t) T);
+        const std::vector<float> hf16 = download(h_f16, (size_t) rows * FF);
+        bool scales_ok = true, finite_ok = true;
+        for (int t = 0; t < T; ++t)
+            if (t != ZERO) scales_ok &= std::isfinite(gs_h[(size_t) t]) && gs_h[(size_t) t] > 0.0f;
+        double e2 = 0, r2 = 0;
+        for (size_t i = 0; i < hf16.size(); ++i) {
+            finite_ok &= std::isfinite(hf16[i]);
+            const double d = (double) hf16[i] - (double) hf[i];
+            e2 += d * d;
+            r2 += (double) hf[i] * (double) hf[i];
+        }
+        const bool norm_ok = r2 > 0;
+        const double f16_rms = norm_ok ? std::sqrt(e2 / r2) : 1.0;
+        f16_tok_ok = scales_ok && finite_ok && norm_ok && f16_rms <= 1e-3;
+        std::printf("  quantize_tokens_f16 vs quantize_tokens H: rms %.3e, scales positive: %s\n", f16_rms, scales_ok ? "yes" : "NO");
+    }
+    const bool ok = split_ok && edge_ok && f16_tok_ok && fe.rms <= 0.2 && fm.rms <= 0.2 && grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
                     ef.rms <= 2e-2 && same_gather && zero_ok &&
                     f4gu <= 1e-5 && f4dn.rms <= 1e-4 && indep && planes_ok && fused_same && hrms <= 1e-5;
     std::printf("parity: %s\n", ok ? "PASS" : "FAIL");

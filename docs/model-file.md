@@ -20,6 +20,10 @@ python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPRO
 `--help` describes every input. `--compat-bf16` converts GGUF projections stored as BF16 in another type. A pack built this way
 without the official tuned drafter is slower than the official file.
 
+For `qwen4exp` models, `per_layer_token_embd.weight` keeps the GGUF's tensor type; the engine accepts `IQ4_NL`, `Q4_0`, `Q4_1`, `Q5_0`,
+`Q5_1`, `Q8_0`, `BF16` and `EXL3R_<K>`. `convert.py` refuses other source types up front; `--splice PACK --ple-q iq4_nl|q8_0 --checkpoint DIR --out NEW.basalt`
+replaces a pack's n-gram table from the BF16 checkpoint.
+
 Each pack's sections, inputs and converter command are on the page for its model.
 
 ## DeepSeek pack

@@ -26,7 +26,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Routed experts, MXFP8 pack (`--experts-mxfp8`) | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values), rounded once from BF16, the scale bringing each block's largest magnitude within 448: 2.66% relative RMS against BF16 per matrix (Q8_0 0.56%, the published NVFP4 9.2%); a least-squared-error scale search gives the same codes. Decode reads them with bf16 activations, the prompt path with MXFP8 activations |
 | Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K as FP16 products |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
-| Hyper-connection down and up matrices | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; the prompt path rounds its activations to E4M3 per token (amax / 448) |
+| Hyper-connection down and up matrices | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; prompt and `sm_89+` decode paths round activations to E4M3 (`amax / 448`), while `< sm_89` decodes with BF16 activations |
 | n-gram table (PLE) | IQ4_NL (`--ple-q iq4_nl`): one signed fp16 scale per 32 values, the best of 16 candidates by least squares weighted by x², so a positive peak can take the codebook's -127 end; else Q8_0 |
 | Output head | int8 rows, one FP32 scale per row (amax / 127), rounded once from BF16 (`head_i8`), its only copy |
 | Token embedding | Q8_0 |
@@ -101,6 +101,23 @@ raised KLD over the whole suite from 0.0718 to 0.1074 and lowered top-1 from 93.
 multilingual, so decode keeps A16. Prompt reads of 1,024 tokens or more run the experts as FP4 products, which costs nothing
 measurable on the short kinds; on the long conversations' prompt reads it is KLD 0.0611 against 0.0537 with 16-bit
 activations, at about twice the prompt-read speed.
+
+Hyper-connection `hc_fp8` decode on Ada (`sm_89`) runs the same E4M3-activation FP8 tensor-core path as `sm_120` (native
+`mma.sync.aligned.m16n8k32...e4m3.e4m3`, `cp.async`-staged `down_small`). Paired against the previous `sm_89` scalar
+BF16-activation fallback on the same calibrated NVFP4 `hc_fp8` pack (`da-z/Qwen4-35B-A3B-Uncensored-NVFP4-Basalt`) over the
+`qwen4-35b-a3b/` reference in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2) (410
+conversations up to 5,120 tokens, 201,448 assistant rows, `--expert-cache 6400 --adapt-swaps 0`, `--kv fp16`, RTX 4080 SUPER):
+
+| `sm_89` `hc_fp8` path | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Scalar BF16-act fallback | 0.1338 ± 0.0068 | 0.00104 | 2.096 | 91.09 ± 0.34% | 1.1250 ± 0.0069 |
+| FP8 E4M3 tensor cores (`sm_120` parity) | 0.1350 ± 0.0068 | 0.00106 | 2.127 | 91.02 ± 0.34% | 1.1266 ± 0.0070 |
+
+Paired on the same rows (2,000 conversation bootstrap resamples), E4M3 activations add KLD +0.00114 ± 0.00040, top-1
+-0.068 ± 0.039 points, and PPL ratio +0.00164 ± 0.00069 (`PPL(B)/PPL(A) = 1.00146 ± 0.00061`), in exchange for 2.98× faster
+`hc_fp8_mix_read` at `T=8` and +11.0% structured decode throughput (`-1.85 ms` per verify window). (Absolute KLD is higher
+than the published base pack above because the tested pack is an uncensored fine-tune scored against the base BF16 reference;
+the paired difference isolates the `hc_fp8` kernel change.)
 
 ### KV cache
 

@@ -273,5 +273,22 @@ class Bf16ProjTest(unittest.TestCase):
             self.assertTrue(verify_pack.verify(str(out), str(gguf), workers=1))
 
 
+class PleTypeCheckTest(unittest.TestCase):
+    def test_accepted_and_refused_ple_types(self):
+        arch = A.for_architecture("qwen4exp")
+        kv = {"general.architecture": "qwen4exp"}
+        for tid, tname in ((20, "IQ4_NL"), (2, "Q4_0"), (3, "Q4_1"), (6, "Q5_0"), (7, "Q5_1"),
+                           (8, "Q8_0"), (30, "BF16"), (183, "EXL3R_3")):
+            arch.check(kv, {}, {"per_layer_token_embd.weight": TensorInfo("per_layer_token_embd.weight", [128, 8], tid, tname, 0)})
+        arch.check(kv, {}, {"token_embd.weight": TensorInfo("token_embd.weight", [128, 8], 8, "Q8_0", 0)})
+        arch.check({"general.architecture": "qwen"}, {},
+                   {"per_layer_token_embd.weight": TensorInfo("per_layer_token_embd.weight", [128, 8], 0, "F32", 0)})
+        for tid, tname in ((12, "Q4_K"), (23, "IQ4_XS"), (1, "F16")):
+            with self.assertRaises(S.ConvertError) as ctx:
+                arch.check(kv, {}, {"per_layer_token_embd.weight": TensorInfo("per_layer_token_embd.weight", [128, 8], tid, tname, 0)})
+            self.assertIn("per_layer_token_embd.weight", str(ctx.exception))
+            self.assertIn("--ple-q", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

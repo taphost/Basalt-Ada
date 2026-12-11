@@ -34,7 +34,7 @@
 #include <unordered_map>
 
 namespace basalt::kernels {
-#if BASALT_CUDA_CC >= 120
+#if BASALT_CUDA_CC >= 89
 namespace {
 using namespace fp8_tma;
 using Bf = __nv_bfloat16;
@@ -364,6 +364,7 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
 }
 
 // a stage for every K step of a partition: the CTA's weight tiles are all requested before the wait
+#if BASALT_CUDA_CC >= 90
 template <class Sg, int Columns>
 struct SmallDownSchedule : Fp8A8TmaMmaSchedule<Columns, Sg::kSmallRows, 128, Columns / 16, Sg::kSmallRows / 16,
                                                Sg::kSegmentK / 128, 1> {
@@ -450,6 +451,97 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads, 1) void d
         }
     }
 }
+#else
+template <class Sg, int Columns>
+struct SmallDownSchedule : Fp8A8MmaSchedule<Columns, Sg::kSmallRows, 128, Columns / 16, Sg::kSmallRows / 8,
+                                            Sg::kSegmentK / 128, 2, Cache::cg, Cache::ca,
+                                            Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast> {};
+
+template <class S, int Columns, int Rows, int K, int Steps, int Kt>
+__device__ __forceinline__ void down_small_run_stages(const std::uint8_t* x, const std::uint8_t* w,
+                                                      float (&sum)[S::kMmaTokens][S::kMmaRows][4], int warp, int lane) {
+    cp_wait<Steps - 1 - Kt>();
+    __syncthreads();
+    fp8_mma_compute_stage<S>(x + Kt * Columns * K, w + Kt * Rows * K, sum, warp, lane);
+    if constexpr (Kt + 1 < Steps)
+        down_small_run_stages<S, Columns, Rows, K, Steps, Kt + 1>(x, w, sum, warp, lane);
+}
+
+// cp.async stage fill for down_small without TMA: every K step of the partition has its own shared stage,
+// feeding the same fp8_mma_compute_stage reduction order as the TMA and stream routes.
+template <class Sg, int Columns>
+__global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads,
+                             SmallDownSchedule<Sg, Columns>::kMinBlocksPerSm) void down_small(
+    const std::uint8_t* __restrict__ activation, const std::uint8_t* __restrict__ weight, float* partials, int columns) {
+    using S = SmallDownSchedule<Sg, Columns>;
+    constexpr int Rows = S::kBlockRows, K = S::kBlockK, Stages = S::kStages;
+    constexpr int Steps = Sg::kSegmentK / K;
+    constexpr int SegsPerRow = S::kSegmentsPerRow;
+    static_assert(Sg::kSegmentK % K == 0 && Sg::kRank % Rows == 0 && Stages == Steps);
+    extern __shared__ __align__(128) unsigned char storage[];
+    auto* x = storage;
+    auto* w = x + Stages * Columns * K;
+    const int row = blockIdx.x / Sg::kSegmentPartitions * Rows;
+    const int part = blockIdx.x % Sg::kSegmentPartitions;
+    const int first_k = part * Steps;
+    const int token0 = Sg::kTokenMajorPartials ? blockIdx.y * Columns : 0;
+    const int tid = threadIdx.x;
+
+    auto stage_tile = [&](int stage, int kt) {
+        const int k_base = (first_k + kt) * K;
+        auto* xs = x + stage * Columns * K;
+        auto* ws = w + stage * Rows * K;
+#pragma unroll
+        for (int task = tid; task < Columns * SegsPerRow; task += S::kThreads) {
+            const int r = task / SegsPerRow;
+            const int seg = task - r * SegsPerRow;
+            const int logical_byte = seg * 16;
+            const int physical_byte = fp8_mma_shared_byte<S>(r, logical_byte);
+            const int tok = token0 + r;
+            const bool valid = tok < columns;
+            cp_async_zfill<16, Cache::ca>(
+                xs + r * K + physical_byte,
+                activation + (std::size_t) (valid ? tok : 0) * Sg::kTotal + k_base + logical_byte,
+                valid ? 16 : 0);
+        }
+#pragma unroll
+        for (int task = tid; task < Rows * SegsPerRow; task += S::kThreads) {
+            const int r = task / SegsPerRow;
+            const int seg = task - r * SegsPerRow;
+            const int logical_byte = seg * 16;
+            const int physical_byte = fp8_mma_shared_byte<S>(r, logical_byte);
+            cp_async<16, Cache::cg>(
+                ws + r * K + physical_byte,
+                weight + (std::size_t) (row + r) * Sg::kTotal + k_base + logical_byte);
+        }
+        cp_commit();
+    };
+
+#pragma unroll
+    for (int kt = 0; kt < Steps; ++kt) stage_tile(kt, kt);
+
+    const int warp = tid >> 5, lane = tid & 31;
+    float sum[S::kMmaTokens][S::kMmaRows][4]{};
+    down_small_run_stages<S, Columns, Rows, K, Steps, 0>(x, w, sum, warp, lane);
+
+#pragma unroll
+    for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+        const int token = warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;
+#pragma unroll
+        for (int mr = 0; mr < S::kMmaRows; ++mr) {
+            const int r = warp % S::kWarpsRows * S::kWarpRows + mr * 8 + 2 * (lane % 4);
+            constexpr int TokenStride = Sg::kTokenMajorPartials ? Sg::kSegmentPartitions * Sg::kRank : Rows;
+            auto* out = Sg::kTokenMajorPartials
+                            ? partials + ((token0 + token) * Sg::kSegmentPartitions + part) * Sg::kRank + row + r
+                            : partials + blockIdx.x * Columns * Rows + token * Rows + r;
+            if (!Sg::kTokenMajorPartials || token0 + token < columns)
+                *reinterpret_cast<float2*>(out) = make_float2(sum[mt][mr][0], sum[mt][mr][1]);
+            if (!Sg::kTokenMajorPartials || token0 + token + 8 < columns)
+                *reinterpret_cast<float2*>(out + 8 * TokenStride) = make_float2(sum[mt][mr][2], sum[mt][mr][3]);
+        }
+    }
+}
+#endif
 
 template <class Sg>
 inline int down_control_elements(int columns, bool injection) {
@@ -942,15 +1034,20 @@ template <class Sg, int T, bool Inject>
 void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool dependent) {
     const int m = r.in.columns;
     using D = SmallDownSchedule<Sg, T>;
-    const Fp8TmaDescriptors maps{fp8_tma_map(s.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK),
-                                 fp8_tma_map(r.down.codes, G::kRank, G::kTotal, D::kBlockRows, D::kBlockK)};
     constexpr auto kernel = down_small<Sg, T>;
     const int bytes = prepare_shared<D::kSharedBytes, kernel, true>();
     const dim3 grid(G::kRank / D::kBlockRows * Sg::kSegmentPartitions, div_up(m, T));
+#if BASALT_CUDA_CC >= 90
+    const Fp8TmaDescriptors maps{fp8_tma_map(s.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK),
+                                 fp8_tma_map(r.down.codes, G::kRank, G::kTotal, D::kBlockRows, D::kBlockK)};
     if (dependent)
         FP8_TMA_CUDA_CHECK(launch_dependent({grid, dim3(D::kThreads), std::size_t(bytes), stream}, kernel, maps, s.partials));
     else
         kernel<<<grid, D::kThreads, bytes, stream>>>(maps, s.partials);
+#else
+    (void) dependent;
+    kernel<<<grid, D::kThreads, bytes, stream>>>(s.codes, r.down.codes, s.partials, m);
+#endif
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     // The reduction consumes only partials and controls: its output replaces down's codes.
     const int controls = down_control_elements<Sg>(m, Inject);
@@ -1016,7 +1113,7 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
 }
 
 }  // namespace
-#else  // BASALT_CUDA_CC < 120 (Ada sm_89 / Ampere sm_80)
+#else  // BASALT_CUDA_CC < 89 (Ampere sm_80 / sm_86)
 namespace {
 using Bf = __nv_bfloat16;
 
@@ -1292,10 +1389,10 @@ __global__ void ada_up_mix_fp8_kernel(const Bf* normalized, const float* lo, con
     if (k == 0) mixed[(std::int64_t) t * kAdaWidth + j] = mix_sum * 0.25f;
 }
 }  // namespace
-#endif  // BASALT_CUDA_CC >= 120
+#endif  // BASALT_CUDA_CC >= 89
 
 void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
-#if BASALT_CUDA_CC >= 120
+#if BASALT_CUDA_CC >= 89
     scratch_base(true);
 #else
     ada_scratch(true);
@@ -1310,7 +1407,7 @@ bool hc_fp8_mix_has(const void* w) {
 }
 
 bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
-#if BASALT_CUDA_CC >= 120
+#if BASALT_CUDA_CC >= 89
     const cudaStream_t stream = (cudaStream_t) stream_;
     Read r{};
     Mode mode{};
@@ -1363,7 +1460,7 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
 namespace hc_fp8_mix_internal {
 
 bool read_on(const HcFusedArgs& a, Route route, void* stream_) {
-#if BASALT_CUDA_CC >= 120
+#if BASALT_CUDA_CC >= 89
     const cudaStream_t stream = (cudaStream_t) stream_;
     Read r{};
     Mode mode{};
@@ -1382,7 +1479,7 @@ bool read_on(const HcFusedArgs& a, Route route, void* stream_) {
 }
 
 bool stream_kernel(const HcFusedArgs& a, bool up, void* stream_) {
-#if BASALT_CUDA_CC >= 120
+#if BASALT_CUDA_CC >= 89
     const cudaStream_t stream = (cudaStream_t) stream_;
     Read r{};
     Mode mode{};

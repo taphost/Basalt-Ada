@@ -85,7 +85,7 @@ class Glm5Next(Arch):
         tail = stem[len(base):].strip("-_ ") if stem.startswith(base) else ""
         return f"{base} {tail}" if tail else base
 
-    def check(self, kv, own):
+    def check(self, kv, own, tensors=None):
         """The invariants the GGUF's own metadata can prove; the tensors each layer kind needs are checked in `meta_extra`,
         the first hook that sees them, so a source of the wrong shape is refused rather than converted into a bad pack."""
         from model_sections import ConvertError

@@ -34,6 +34,8 @@ FORM = {
 }
 # PLE key encodings the engine reads natively; other quantized keys need --compat-bf16
 NATIVE_PLE_KEY = {"Q2_0", "Q8_0"}
+PLE_TENSOR = "per_layer_token_embd.weight"
+PLE_TYPES = frozenset({"IQ4_NL", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "BF16"})
 NATIVE_PROJ_SUFFIXES = (
     ".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
     ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
@@ -143,6 +145,22 @@ class Qwen4Exp(Arch):
         if kv.get("general.quantized_by"):
             lic["quantized_by"] = kv["general.quantized_by"]
         return lic
+
+    def check(self, kv, own, tensors=None):
+        if kv.get("general.architecture") != "qwen4exp" or not tensors:
+            return
+        t = tensors.get(PLE_TENSOR)
+        if t is None:
+            return
+        if t.type_name in PLE_TYPES or 181 <= t.type_id <= 188:
+            return
+        from model_sections import ConvertError
+        raise ConvertError(
+            f"{PLE_TENSOR} is {t.type_name}, which the engine cannot read "
+            f"(accepted: IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, BF16 or EXL3R_<K>); "
+            f"convert a GGUF whose n-gram table uses one of those types, or replace the table "
+            f"from the model's BF16 checkpoint with --splice PACK --ple-q iq4_nl (or q8_0) --checkpoint DIR"
+        )
 
     def default_name(self, first_gguf, kv, sections_from=False):
         tag = re.search(r"flash-next[-.](.+)$", gguf_stem(first_gguf), re.I)

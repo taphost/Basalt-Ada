@@ -1909,18 +1909,51 @@ __global__ void rebase_kernel(const int32_t* __restrict__ bounds, int n, int32_t
 }
 
 __global__ void f32_to_f16_rows_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
-                                       int64_t rows, int cols, int64_t ld, uint16_t* __restrict__ out) {
-    const int64_t n4 = rows * (cols >> 2);
-    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n4) return;
-    const int c4 = (int) (idx % (cols >> 2));
-    const int64_t r = idx / (cols >> 2);
+                                       int64_t rows, int cols, int64_t ld, uint16_t* __restrict__ out,
+                                       float* __restrict__ gs) {
+    const int64_t r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int n4 = cols >> 2;
     const int64_t sr = ids ? ids[r] : r;
-    const float4 v = *reinterpret_cast<const float4*>(x + sr * ld + (c4 << 2));
-    const __half2 h0 = __float22half2_rn(make_float2(v.x, v.y));
-    const __half2 h1 = __float22half2_rn(make_float2(v.z, v.w));
-    *reinterpret_cast<uint2*>(out + r * cols + (c4 << 2)) =
-        make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+    const float4* src = reinterpret_cast<const float4*>(x + sr * ld);
+    uint2* dst = reinterpret_cast<uint2*>(out + r * cols);
+
+    float amax = 0.0f;
+    for (int c4 = tid; c4 < n4; c4 += 256) {
+        const float4 v = src[c4];
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    __shared__ float smax[8];
+    if (lane == 0) smax[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float w = lane < 8 ? smax[lane] : 0.0f;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) w = fmaxf(w, __shfl_xor_sync(0xffffffffu, w, o));
+        if (lane == 0) smax[0] = w;
+    }
+    __syncthreads();
+    const float row_amax = smax[0];
+    const bool extreme = gs != nullptr && (row_amax > 1024.0f || (row_amax > 0.0f && row_amax < 1e-3f));
+    const float g = extreme ? row_amax : 1.0f;
+    if (tid == 0 && gs) gs[r] = g;
+    const float raw_inv = extreme ? 1.0f / g : 1.0f;
+    const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
+    for (int c4 = tid; c4 < n4; c4 += 256) {
+        const float4 v = src[c4];
+        const __half2 h0 = __float22half2_rn(make_float2(v.x * inv, v.y * inv));
+        const __half2 h1 = __float22half2_rn(make_float2(v.z * inv, v.w * inv));
+        dst[c4] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+    }
+}
+
+__global__ void fill_ones_kernel(float* __restrict__ gs, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) gs[i] = 1.0f;
 }
 
 struct AdaGemmArgs {
@@ -1929,6 +1962,7 @@ struct AdaGemmArgs {
     const unsigned long long* blobs;
     size_t stride, w_off, tail_off;
     const uint16_t* a16;
+    const float* gs;
     const int32_t *bounds, *blk_off, *ids, *dst_ids;
     float* dst;
     uint16_t* dst_f16;
@@ -2147,11 +2181,13 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
                 const int lr = base_m + mt * 16 + h * 8;
                 if (first + lr >= cnt) continue;
                 const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
+                const int64_t sc_row = GATHER ? (int64_t) tok_s[lr] : (int64_t) (brow0 + lr);
+                const float gscale = a.gs ? a.gs[sc_row] : 1.0f;
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     const int col = rb * 64 + warp_n * 16 + r * 8 + 2 * tig;
-                    const float g0 = acc[mt][r][2 * h], g1 = acc[mt][r][2 * h + 1];
-                    const float u0 = acc[mt][r + 2][2 * h], u1 = acc[mt][r + 2][2 * h + 1];
+                    const float g0 = acc[mt][r][2 * h] * gscale, g1 = acc[mt][r][2 * h + 1] * gscale;
+                    const float u0 = acc[mt][r + 2][2 * h] * gscale, u1 = acc[mt][r + 2][2 * h + 1] * gscale;
                     float v0, v1;
                     if (a.gelu) {
                         v0 = ada_gelu_gate(g0, u0, tail);
@@ -2181,10 +2217,12 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
                 const int lr = base_m + mt * 16 + h * 8;
                 if (first + lr >= cnt) continue;
                 const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
+                const int64_t sc_row = GATHER ? (int64_t) tok_s[lr] : (int64_t) (brow0 + lr);
+                const float gscale = a.gs ? a.gs[sc_row] : 1.0f;
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const int col = rb * kAdaBR + warp_n * 32 + r * 8 + 2 * tig;
-                    const float v0 = acc[mt][r][2 * h], v1 = acc[mt][r][2 * h + 1];
+                    const float v0 = acc[mt][r][2 * h] * gscale, v1 = acc[mt][r][2 * h + 1] * gscale;
                     if (a.dst_f16)
                         *reinterpret_cast<__half2*>(a.dst_f16 + out_row * a.ld_dst + col) = __floats2half2_rn(v0, v1);
                     else
@@ -2221,15 +2259,14 @@ void rebase(const int32_t* bounds, int n, int32_t* out, void* stream) {
     rebase_kernel<<<1, n + 1, 0, (cudaStream_t) stream>>>(bounds, n, out);
     ck(cudaGetLastError(), "rebase");
 }
-void quantize(const float* x, const int32_t* ids, const int32_t*, const int32_t*, int, void* a4, float*,
+void quantize(const float* x, const int32_t* ids, const int32_t*, const int32_t*, int, void* a4, float* gs,
               int64_t cols, int64_t ld, int64_t rows, void* stream, bool) {
     if (rows <= 0) return;
-    const int64_t n4 = rows * (cols >> 2);
-    f32_to_f16_rows_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
-        x, ids, rows, (int) cols, ld, static_cast<uint16_t*>(a4));
+    f32_to_f16_rows_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(
+        x, ids, rows, (int) cols, ld, static_cast<uint16_t*>(a4), gs);
     ck(cudaGetLastError(), "quantize");
 }
-void quantize_f16(const uint16_t* x, const int32_t*, const int32_t*, int, void* a4, float*,
+void quantize_f16(const uint16_t* x, const int32_t*, const int32_t*, int, void* a4, float* gs,
                   int64_t cols, int64_t ld, int64_t rows, void* stream) {
     if (rows <= 0) return;
     if (ld == cols) {
@@ -2240,12 +2277,15 @@ void quantize_f16(const uint16_t* x, const int32_t*, const int32_t*, int, void* 
                              cudaMemcpyDeviceToDevice, (cudaStream_t) stream),
            "quantize_f16 2d");
     }
+    if (gs) {
+        fill_ones_kernel<<<(unsigned) ((rows + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gs, rows);
+        ck(cudaGetLastError(), "quantize_f16 scales");
+    }
 }
-void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float*, void* stream, bool) {
+void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream, bool) {
     if (tokens <= 0) return;
-    const int64_t n4 = tokens * (cols >> 2);
-    f32_to_f16_rows_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
-        x, nullptr, tokens, (int) cols, ld, static_cast<uint16_t*>(a4));
+    f32_to_f16_rows_kernel<<<(unsigned) tokens, 256, 0, (cudaStream_t) stream>>>(
+        x, nullptr, tokens, (int) cols, ld, static_cast<uint16_t*>(a4), gs);
     ck(cudaGetLastError(), "quantize tokens");
 }
 void gather_tails(const Product& p, size_t tail_off, float* dst, void* stream) {
@@ -2299,6 +2339,7 @@ void run(const Product& p, void* stream) {
     a.w_off = p.w_off;
     a.tail_off = p.tail_off;
     a.a16 = static_cast<const uint16_t*>(p.a4);
+    a.gs = p.gs;
     a.bounds = p.bounds;
     a.blk_off = flat ? p.blk_off : nullptr;
     a.ids = p.ids;
@@ -2349,7 +2390,7 @@ void run_experts(const Group& g, int i0, int n, void* stream) {
     Product dn;
     for (int i = 0; i < n; ++i) dn.blob[i] = gu.blob[i];
     dn.w_off = g.down_off; dn.w_rows = kN; dn.w_cols = kFF; dn.n = n;
-    dn.a4 = g.a4h; dn.gs = g.gsh; dn.bounds = g.rel;
+    dn.a4 = g.a4h; dn.gs = nullptr; dn.bounds = g.rel;
     dn.dst = g.dm + r0 * kN; dn.ld_dst = kN; dn.max_rows = maxr;
     run(dn, stream);
 }
@@ -2369,10 +2410,18 @@ bool batch_supported() { return false; }
 bool tma_fits(int, int) { return false; }
 void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream) {
     if (tokens <= 0) return;
-    cudaMemsetAsync(gs, 0, (size_t) tokens * sizeof(float), (cudaStream_t) stream);
-    cudaMemcpy2DAsync(a4, (size_t) cols * 2, x, (size_t) ld * 2, (size_t) cols * 2, (size_t) tokens,
-                      cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
-    ck(cudaGetLastError(), "ada quantize_tokens_f16");
+    if (gs) {
+        fill_ones_kernel<<<(unsigned) ((tokens + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gs, tokens);
+        ck(cudaGetLastError(), "ada quantize_tokens_f16 scales");
+    }
+    if (ld == cols) {
+        ck(cudaMemcpyAsync(a4, x, (size_t) tokens * (size_t) cols * 2, cudaMemcpyDeviceToDevice, (cudaStream_t) stream),
+           "ada quantize_tokens_f16 copy");
+    } else {
+        ck(cudaMemcpy2DAsync(a4, (size_t) cols * 2, x, (size_t) ld * 2, (size_t) cols * 2, (size_t) tokens,
+                             cudaMemcpyDeviceToDevice, (cudaStream_t) stream),
+           "ada quantize_tokens_f16 2d");
+    }
 }
 void run_batch(const Batch&, void*) {
     basalt::log::error("basalt", "prefill fp4: run_batch requires sm_100+");

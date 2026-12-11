@@ -163,7 +163,7 @@ void exl3_ring_dequant_row(const uint8_t* row, int k, const float* bias160, floa
 }
 
 // ---------------------------------------------------------------------------------------------------
-enum class PleFormat { IQ4_NL, Q5_0, Q5_1, Q8_0, BF16, EXL3 };
+enum class PleFormat { IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, BF16, EXL3 };
 
 struct PleTable::Impl {
     GgufFile* file = nullptr;
@@ -217,6 +217,12 @@ struct PleTable::Impl {
             // an out-of-range row reads as zeros in both modes (the head bias is not added to it)
             if (index >= n_rows) std::memset(out160, 0, (size_t) hd * sizeof(float));
             else exl3_ring_dequant_row(row, exl3_k, bias_of(index), out160, hd);
+            break;
+        case PleFormat::Q4_0:
+            for (int b = 0; b < hd / 32; ++b) basalt::dequantize_q4_0(row + (size_t) b * 18, out160 + b * 32);
+            break;
+        case PleFormat::Q4_1:
+            for (int b = 0; b < hd / 32; ++b) basalt::dequantize_q4_1(row + (size_t) b * 20, out160 + b * 32);
             break;
         case PleFormat::Q5_0:
             for (int b = 0; b < hd / 32; ++b) basalt::dequantize_q5_0(row + (size_t) b * 22, out160 + b * 32);
@@ -273,8 +279,10 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     }
     impl_->hd = (int) t->shape[0];
     const int hd = impl_->hd;
-    // IQ4_NL, Q5_0, Q5_1, Q8_0, BF16 or EXL3 rows
+    // IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, BF16 or EXL3 rows
     if (std::strcmp(t->type_name(), "IQ4_NL") == 0) impl_->fmt = PleFormat::IQ4_NL;
+    else if (std::strcmp(t->type_name(), "Q4_0") == 0) impl_->fmt = PleFormat::Q4_0;
+    else if (std::strcmp(t->type_name(), "Q4_1") == 0) impl_->fmt = PleFormat::Q4_1;
     else if (std::strcmp(t->type_name(), "Q5_0") == 0) impl_->fmt = PleFormat::Q5_0;
     else if (std::strcmp(t->type_name(), "Q5_1") == 0) impl_->fmt = PleFormat::Q5_1;
     else if (std::strcmp(t->type_name(), "Q8_0") == 0) impl_->fmt = PleFormat::Q8_0;
@@ -305,12 +313,13 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             impl_->head_bias[i] = f32_from_f16(v);
         }
     } else {
-        err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not IQ4_NL, Q5_0, Q5_1, Q8_0, BF16 or EXL3R_<K>";
+        err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, BF16 or EXL3R_<K>";
         close();
         return false;
     }
     impl_->rb = impl_->fmt == PleFormat::EXL3 ? (uint32_t) ple_exl3_row_bytes(impl_->exl3_k, hd)
               : impl_->fmt == PleFormat::Q8_0 ? (uint32_t) (hd / 32) * 34
+              : impl_->fmt == PleFormat::Q4_1 ? (uint32_t) (hd / 32) * 20
               : impl_->fmt == PleFormat::Q5_0 ? (uint32_t) (hd / 32) * 22
               : impl_->fmt == PleFormat::Q5_1 ? (uint32_t) (hd / 32) * 24
               : impl_->fmt == PleFormat::BF16 ? (uint32_t) hd * 2 : (uint32_t) (hd / 32) * 18;
@@ -462,7 +471,8 @@ bool PleTable::locked() const { return impl_->locked; }
 bool PleTable::ram_staged() const { return impl_->ram.data() != nullptr; }
 const char* PleTable::format() const {
     return impl_->fmt == PleFormat::EXL3 ? ggml_type_name((uint32_t) (PLE_EXL3_TYPE_BASE + impl_->exl3_k))
-         : impl_->fmt == PleFormat::Q8_0 ? "Q8_0" : impl_->fmt == PleFormat::Q5_0 ? "Q5_0"
+         : impl_->fmt == PleFormat::Q8_0 ? "Q8_0" : impl_->fmt == PleFormat::Q4_0 ? "Q4_0"
+           : impl_->fmt == PleFormat::Q4_1 ? "Q4_1" : impl_->fmt == PleFormat::Q5_0 ? "Q5_0"
            : impl_->fmt == PleFormat::Q5_1 ? "Q5_1"
            : impl_->fmt == PleFormat::BF16 ? "BF16" : "IQ4_NL";
 }
@@ -470,14 +480,19 @@ PleIo PleTable::mode() const { return impl_->mode; }
 
 bool PleTable::host_view(PleHostView& v) const {
     if (impl_->mode != PleIo::Mmap || impl_->data == nullptr) return false;
-    if (impl_->fmt != PleFormat::IQ4_NL && impl_->fmt != PleFormat::EXL3 && impl_->fmt != PleFormat::Q8_0) return false;
+    if (impl_->fmt != PleFormat::IQ4_NL && impl_->fmt != PleFormat::EXL3 && impl_->fmt != PleFormat::Q8_0 &&
+        impl_->fmt != PleFormat::Q4_1 && impl_->fmt != PleFormat::Q4_0)
+        return false;
     static const Mul1BySum cb;
     v.data = impl_->data;
     v.device = impl_->ram.device();
     v.n_rows = impl_->n_rows;
     v.row_bytes = impl_->rb;
     v.hd = impl_->hd;
-    v.fmt = impl_->fmt == PleFormat::IQ4_NL ? 0 : impl_->fmt == PleFormat::EXL3 ? 1 : 2;
+    v.fmt = impl_->fmt == PleFormat::IQ4_NL ? 0
+          : impl_->fmt == PleFormat::EXL3   ? 1
+          : impl_->fmt == PleFormat::Q8_0   ? 2
+          : impl_->fmt == PleFormat::Q4_1   ? 3 : 4;
     v.exl3_k = impl_->exl3_k;
     v.head_bias = impl_->fmt == PleFormat::EXL3 ? impl_->head_bias.data() : nullptr;
     v.mul1_by_sum = cb.v;
