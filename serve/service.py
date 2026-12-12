@@ -1844,7 +1844,7 @@ class Service:
                 # timeout does not abort a healthy queued request; one that left while queued gives its place up.
                 got = False
                 try:
-                    while not got:
+                    while not got and not cancel.is_set():
                         got = self.fifo.acquire(timeout=QUEUE_BEAT_S)
                         if got:
                             turn.callback(self.fifo.release)
@@ -1857,7 +1857,8 @@ class Service:
                         self.status["queued"] -= 1
                         self.waiting.pop(id(wait_key), None)
                     raise
-                if not got:                              # cancelled while queued
+                if not got or cancel.is_set():
+                    turn.close()                        # cancellation may win while the FIFO is acquired
                     with self.status_lock:
                         self.status["queued"] -= 1
                         self.waiting.pop(id(wait_key), None)
@@ -2491,7 +2492,7 @@ class Service:
             if not par:
                 got = False
                 try:
-                    while not got:
+                    while not got and not cancel.is_set():
                         got = self.fifo.acquire(timeout=QUEUE_BEAT_S)
                         if got:
                             turn.callback(self.fifo.release)
@@ -2504,7 +2505,8 @@ class Service:
                         self.status["queued"] -= 1
                         self.waiting.pop(id(wait_key), None)
                     raise
-                if not got:
+                if not got or cancel.is_set():
+                    turn.close()                        # cancellation may win while the FIFO is acquired
                     with self.status_lock:
                         self.status["queued"] -= 1
                         self.waiting.pop(id(wait_key), None)
