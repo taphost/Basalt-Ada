@@ -2,12 +2,15 @@
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 
 namespace basalt::prefill {
@@ -83,11 +86,27 @@ bool Prefill::Run::Chunk::execute() {
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
     const auto& la = basalt::kernels::loop_adapter();
+    static const bool per_layer = [] {
+        const char* v = std::getenv("BASALT_PREFILL_CHECKPOINT");
+        return v != nullptr && std::string(v) == "layers";
+    }();
+    bool first_ck = false;
     if (!la.loaded()) {
         for (int64_t l = LB; l < LE; ++l) {
             if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
             cur_step = l;
             if (!layer(l)) return false;
+            if (c0 == 0 && (per_layer || !first_ck)) {
+                first_ck = true;
+                char what[96];
+                if (per_layer)
+                    std::snprintf(what, sizeof what, "a prompt layer (layer %lld) of the first chunk", (long long) l);
+                else
+                    std::snprintf(what, sizeof what, "the first prompt layer's kernels");
+                // the checkpoint logs the error under `what`; a sticky failure poisons the context, so end the
+                // process - the server restarts it on the next request, as after any error exit
+                if (!core::cuda_checkpoint(what)) core::end_engine(1);
+            }
         }
         return true;
     }
@@ -97,6 +116,17 @@ bool Prefill::Run::Chunk::execute() {
         cur_step = step;
         const auto& st = la.step(step);
         if (!layer(st.phys_layer)) return false;
+        if (c0 == 0 && (per_layer || !first_ck)) {
+            first_ck = true;
+            char what[96];
+            if (per_layer)
+                std::snprintf(what, sizeof what, "a prompt layer (layer %lld) of the first chunk", (long long) st.phys_layer);
+            else
+                std::snprintf(what, sizeof what, "the first prompt layer's kernels");
+            // the checkpoint logs the error under `what`; a sticky failure poisons the context, so end the
+            // process - the server restarts it on the next request, as after any error exit
+            if (!core::cuda_checkpoint(what)) core::end_engine(1);
+        }
         if (st.is_prelude_end) {
             r_widen(m.Rb, T * D, m.cs);
             if (cudaMemcpyAsync(m.loop_anchor, m.R, (size_t) T * D * sizeof(float),
