@@ -171,8 +171,9 @@ public:
                                                     std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
                                                     (continuous ? " continuous=1" : "") + (slot_logit_bias() ? " slot_bias=1" : "")
                                               : std::string();
-        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" BASALT_VERSION "\n",
-                    (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
+        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s engine=" BASALT_VERSION "\n",
+                    (long long) n_vocab, (long long) o.max_context, o.spec, o.mtp_max_t, lookup_on() ? o.suffix_draft : 0,
+                    slots.c_str());
     }
     bool prompt_window_ready() {
         if (halted() || !batch_on()) return false;
@@ -800,7 +801,11 @@ public:
         if (!to_disk && disk_wants && !capture_admit(need, floor) && disk.fits(estimate, disk_queue_cap()) &&
             disk.takes(estimate, disk_queue_cap()) && capture_admit(need, guard))
             to_disk = true;
-        if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate)) return true;
+        // The outgoing conversation arrives at a full RAM tier: shed the parked conversations that fit least before
+        // refusing it. Without this the physical-RAM gate closes on every new park while every old one keeps its
+        // space, and the request re-reads its whole prompt on the next turn (#1129, whose shed the shared park path
+        // dropped). The disk tier, where it can take the image, was already preferred above.
+        if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
         basalt::core::SavedConversation image;
         if (!capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true)) {
             if (!state_refused) return false;
