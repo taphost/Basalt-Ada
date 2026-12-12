@@ -18,6 +18,7 @@ public:
     void end_prompt() override;
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
     int prefill_window_rows() const override;
+    int prompt_fold_window() const override;
     int prefill_alone_rows() const override { return 0; }   // alone, a read stays one part (its own chunks)
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }   // between rounds, never beside
     int64_t prefill_between_min_rows() const override { return 2 * kBetweenRows; }
@@ -129,6 +130,7 @@ private:
     int r0_ = 0, rows_ = 0, kept_ = 0;
     int64_t pos0_ = 0;
     bool own_ = false;
+    bool reading_win_ = false;   ///< the last batch window was a forced prompt-fold read (not speculative drafts)
     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
     basalt::core::DraftCumAdapt cum_{e_.draft_table()};
