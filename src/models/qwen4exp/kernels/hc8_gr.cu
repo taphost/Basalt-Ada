@@ -311,8 +311,6 @@ __device__ void hc8_up(const Hc8Gr& p, int blk) {
 template <int TT>
 __global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up<TT>(p, blockIdx.x); }
 
-    }
-}
 #endif  // BASALT_CUDA_CC >= 90
 
 #else

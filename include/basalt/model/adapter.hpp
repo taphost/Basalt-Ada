@@ -283,6 +283,9 @@ public:
     }
     /// Takes the memory the session will hold (expert tiers), so the first request does not wait for it.
     virtual Result prepare() { return {}; }
+    /// Once per incoming generation on the serving thread, before any prompt work, including a full cache hit.
+    /// Other slots may be active. Shared model state is reachable through the first session.
+    virtual void before_request() {}
     /// The prompt is read: workspaces a part kept with `more` go back.
     virtual void end_prompt() {}
     /// Another admission's prompt read follows at once (until the next end_prompt): buffers the read holds may stay for it.

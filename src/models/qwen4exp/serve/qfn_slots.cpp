@@ -93,19 +93,25 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
     const int n_sides = (int) stages.size() + 1;   // side 0 is CUDA0, k >= 1 the stages
     if (stages.empty()) {   // one card: no side to agree with, so no vectors unless a grow is due
         basalt::core::SessionState& u = stage_state((size_t) 0, b);
-        if (cells_needed(u, positions) <= basalt::core::session_kv_cells(u)) return {};
+        if (!u.kv_remap_due && cells_needed(u, positions) <= basalt::core::session_kv_cells(u)) return {};
     }
     std::vector<int64_t> before((size_t) n_sides, -1);   // cells each side's slot held before its fit; -1: no grow due there
     std::vector<bool> fresh((size_t) n_sides, false);
     for (int k = 0; k < n_sides; ++k) {
         basalt::core::SessionState& u = stage_state((size_t) k, b);
         const int64_t need = cells_needed(u, positions);
-        if (need <= basalt::core::session_kv_cells(u)) continue;
-        fresh[(size_t) k] = !u.kv_extra.empty() && basalt::core::session_kv_cells(u) == 0;   // a slot's state backed from nothing
+        if (need <= basalt::core::session_kv_cells(u)) {
+            fresh[(size_t) k] = u.kv_remap_due;
+            continue;
+        }
+        fresh[(size_t) k] = u.kv_remap_due || (!u.kv_extra.empty() && basalt::core::session_kv_cells(u) == 0);   // a slot's state backed from nothing
         before[(size_t) k] = basalt::core::session_kv_cells(u);
         std::string ke;
         if (!kv_fit_side(kv_side(k), u, slot_cells(u, positions), ke, true, need)) {
             const bool short_now = kv_short;
+            // a side grown from zero may keep its cells after a failed rollback: its remap stays due
+            for (int j = 0; j < k; ++j)
+                if (fresh[(size_t) j]) stage_state((size_t) j, b).kv_remap_due = true;
             // all-or-rollback: the sides before k give back the cells they took
             for (int j = 0; j < k; ++j) {
                 if (before[(size_t) j] < 0) continue;
@@ -135,7 +141,27 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
         regrow_due_ = true;
     }
     for (int k = 0; k < n_sides; ++k)
-        if (fresh[(size_t) k]) basalt::core::slot_state_remap(stage_state((size_t) k, b));
+        if (fresh[(size_t) k]) stage_state((size_t) k, b).kv_remap_due = true;
+    for (int k = 0; k < n_sides; ++k) {
+        if (!fresh[(size_t) k]) continue;
+        basalt::core::SessionState& u = stage_state((size_t) k, b);
+        const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+        std::string re;
+        if (!basalt::core::slot_state_remap(u, re)) {
+            for (int j = 0; j < n_sides; ++j) {
+                if (before[(size_t) j] < 0) continue;
+                std::string ue;
+                if (kv_release_side(kv_side(j), stage_state((size_t) j, b), before[(size_t) j], ue, false,
+                                    before[(size_t) j] == 0)) {
+                    if (before[(size_t) j] == 0) stage_state((size_t) j, b).kv_remap_due = false;
+                } else {
+                    basalt::log::warn("basalt serve", "elastic KV: %s", ue.c_str());
+                }
+            }
+            regrow_due_ = true;
+            return {Status::Error, re};
+        }
+    }
     return {};
 }
 

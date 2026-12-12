@@ -870,11 +870,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             basalt::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, basalt::kernels::rope_scaling());
     }
     // a whole state's page table is the shared IDENTITY (identity_page_table), the simplest legal mapping; a streamed
-    // state starts with nothing resident, a ring at `block % n_slots`.
-    if (p.mode == 1) {
-        basalt::kernels::kv_stream_reset(st.map, nullptr);
-    } else if (p.mode == 2) {
-        basalt::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
+    // state starts with nothing resident, a ring at `block % n_slots`.  A lazy slot's arena is not backed yet;
+    // `slot_state_remap` initializes its page tables when the slot is first backed.
+    if (!g_kv_lazy) {
+        if (p.mode == 1) {
+            basalt::kernels::kv_stream_reset(st.map, nullptr);
+        } else if (p.mode == 2) {
+            basalt::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
+        }
     }
     cudaDeviceSynchronize();
     return c.used;

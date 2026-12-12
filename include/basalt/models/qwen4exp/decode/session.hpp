@@ -88,6 +88,8 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is the behaviour without the PLE.
     PleRun ple;
+    /// Set when a lazy slot is freshly backed and cleared once `slot_state_remap` completes, so a failed remap is retried.
+    bool kv_remap_due = false;
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because the token path
@@ -108,8 +110,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1);
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                          const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1);
-/// A slot whose state was given back and backed again (zeroed): its PLE window as a new session's.
-void slot_state_remap(SessionState& s);
+/// A slot whose state was given back and backed again (zeroed): reinitializes streamed/ring page tables and resets its PLE window.
+bool slot_state_remap(SessionState& s, std::string& err);
 /// Zeroes what a slot's session keeps, as `session_zero` does for a whole one.
 void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the rope

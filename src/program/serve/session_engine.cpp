@@ -255,7 +255,9 @@ public:
         }
         model_reply(-1, slots, &reply);
     }
-    void between_requests(const std::string&) override {}
+    void between_requests(const std::string& line) override {
+        if (line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0) sessions_[0]->before_request();
+    }
     Flow run_request() override;
     void enc_command(const std::string& cmd) override;
     MediaCache<Block> media_cache;

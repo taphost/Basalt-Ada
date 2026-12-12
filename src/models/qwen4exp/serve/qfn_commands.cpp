@@ -9,6 +9,8 @@
 #include "../../../program/tokenizer/unicode_flags.hpp"
 #include "../../../program/cli/tokens.hpp"
 
+#include <algorithm>
+
 namespace basalt::models::qwen4exp::serve {
 
 int64_t QfnEngine::gpu_slots() const {
@@ -182,6 +184,23 @@ QfnEngine::~QfnEngine() {
         cudaFree(p);
     }
     fixed_res_d.clear();
+}
+
+void QfnSession::before_request() {
+    const double minutes = e_.o.expert_profile_save_min;
+    if (e_.heat.empty() || !(minutes > 0) ||
+        Clock::now() - e_.profile_saved_at < std::chrono::duration<double>(minutes * 60.0)) return;
+
+    // Let the worker finish publishing swaps before taking a snapshot. A prompt's loan
+    // may still be returning after a short reply. Never rank those slots as missing.
+    e_.ba_join();
+    if (std::none_of(e_.heat.begin(), e_.heat.end(), [](double h) { return h > 0; })) return;
+    std::string err;
+    if (!e_.finish_loan_return(true, err)) {
+        basalt::log::warn("basalt serve", "expert profile save deferred: %s", err.c_str());
+        return;
+    }
+    e_.save_profile("periodic");
 }
 
 void QfnEngine::at_exit() {

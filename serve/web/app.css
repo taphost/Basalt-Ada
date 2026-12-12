@@ -657,3 +657,18 @@ a.tot { color: inherit; text-decoration: none; }
 .sidle { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; }
 .sidle b { font: 500 16px/1.2 var(--font-sans); color: var(--fg-2); }
 .sidle span { font: 400 12px/1.4 var(--font-mono); color: var(--fg-3); }
+
+/* large-viewport readability: the layout is designed for <=1600px at fixed px sizes,
+   so the document is scaled with zoom on big monitors. vh units ignore zoom,
+   so body dimensions are divided by the factor to stay in-viewport. */
+@media (min-width: 2000px) { html { zoom: 1.25; } body { min-height: calc(100vh / 1.25); } }
+@media (min-width: 2560px) { html { zoom: 1.5; } body { min-height: calc(100vh / 1.5); } }
+@media (min-width: 3400px) { html { zoom: 1.85; } body { min-height: calc(100vh / 1.85); } }
+@media (min-width: 2000px) and (height > 760px) { body { height: calc(100vh / 1.25); } }
+@media (min-width: 2560px) and (height > 760px) { body { height: calc(100vh / 1.5); } }
+@media (min-width: 3400px) and (height > 760px) { body { height: calc(100vh / 1.85); } }
+/* 761-850px cannot fit header + hero + panel + footer in the viewport;
+   let the body size to its content (page scrolls) so the footer never overlaps. */
+@media (min-width: 3400px) and (height > 760px) and (height < 851px) {
+  body { height: auto; min-height: calc(100vh / 1.85); }
+}
