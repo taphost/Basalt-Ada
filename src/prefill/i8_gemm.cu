@@ -798,7 +798,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
 }
 #else
 namespace {
-constexpr int kAdaBt = 64, kAdaBr = 128, kAdaBk = 64, kAdaSt = 2;
+constexpr int kAdaBt = 128, kAdaBr = 128, kAdaBk = 64, kAdaSt = 2;
 constexpr int kAdaWt = 2, kAdaWr = 4, kAdaNt = kAdaWt * kAdaWr * 32;
 constexpr int kAdaWtok = kAdaBt / kAdaWt, kAdaWrow = kAdaBr / kAdaWr;
 constexpr int kAdaMt = kAdaWtok / 16, kAdaMr = kAdaWrow / 8;
