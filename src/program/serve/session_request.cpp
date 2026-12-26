@@ -142,6 +142,9 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     if (tail_only) d.next_token = &outv[(size_t) e0];
     else (T > 1 ? d.row_tokens : d.next_token) = outv.data();
     d.sampling = &req_sp;
+    if (runtime_.o.lptune && produced_n == 0 && !runtime_.bs.empty() &&
+        !runtime_.bs[(size_t) rt_.active_slot()].lptune_edited)
+        runtime_.bs[(size_t) rt_.active_slot()].lptune_pending = true;   // the first window that produces the reply leaves the edit pending, folded tail included
     d.history = hist_n > 0 ? history_.data() : nullptr;
     d.history_len = hist_n;
     forced_ = e0;

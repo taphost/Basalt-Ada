@@ -24,6 +24,7 @@ constexpr size_t kStride = (size_t) kHeads * kKeys * kKeys;
 
 int fails = 0;
 
+#ifdef BASALT_LPTUNE_QWEN4
 void check(const std::vector<float>& state, const std::vector<float>& weights, float strength) {
     const size_t n = (size_t) kLayers * kStride;
     float* d_state = nullptr;
@@ -82,6 +83,7 @@ void check(const std::vector<float>& state, const std::vector<float>& weights, f
                 ok ? "" : "  FAIL");
     if (!ok) ++fails;
 }
+#endif
 
 #ifdef BASALT_LPTUNE_DENSE
 // the dense kernel at the Qwen3.8-27B geometry: 48 layers, 48 heads, grouped-head rows of 128
@@ -159,8 +161,10 @@ int main() {
     std::vector<float> state(n), weights((size_t) 2 * kLayers * kHeads * kKeys * kKeys);
     for (float& v : state) v = nd(rng);
     for (float& v : weights) v = nd(rng) * 0.1f;
+#ifdef BASALT_LPTUNE_QWEN4
     check(state, weights, 1.0f);
     check(state, weights, 0.5f);
+#endif
 #ifdef BASALT_LPTUNE_DENSE
     {
         const size_t dn = (size_t) kDLayers * kDStride;
